@@ -1,0 +1,98 @@
+import "dotenv/config";
+
+function numEnv(name: string, fallback: number): number {
+  const v = process.env[name];
+  if (v === undefined || v === "") return fallback;
+  const n = Number(v);
+  if (Number.isNaN(n)) throw new Error(`Env var ${name} is not a number: ${v}`);
+  return n;
+}
+
+// `??` only falls back on undefined/null, not on an empty string -- and a
+// blank line in .env (e.g. "VULCAN_BIN=") loads as "", not undefined. Every
+// optional string env var needs this, not `??`, or a deliberately-blank
+// line silently becomes an empty-string value instead of the fallback.
+function strEnv(name: string, fallback: string): string {
+  const v = process.env[name];
+  return v === undefined || v === "" ? fallback : v;
+}
+
+export type TradingMode = "paper" | "live";
+
+function modeEnv(): TradingMode {
+  const raw = process.env.TRADING_MODE;
+  const v = (raw === undefined || raw === "" ? "paper" : raw).trim().toLowerCase();
+  if (v !== "paper" && v !== "live") {
+    throw new Error(`TRADING_MODE must be "paper" or "live", got: ${v}`);
+  }
+  return v;
+}
+
+export const config = {
+  // "paper" (default, no wallet needed, simulated against live prices) or
+  // "live" (real funds -- requires VULCAN_WALLET_NAME + VULCAN_WALLET_PASSWORD).
+  mode: modeEnv(),
+
+  // Path to the vulcan binary. Defaults to just "vulcan", assuming it's on
+  // PATH (the installer's default: ~/.local/bin/vulcan, or wherever `cargo
+  // install` put it). Override if it's installed somewhere else.
+  vulcanBin: strEnv("VULCAN_BIN", "vulcan"),
+
+  // Only used when mode = "live". The wallet must already exist (`vulcan
+  // wallet create --name <name>`) and be funded. Never put the password in
+  // this file if you can avoid it -- export it in your shell instead so it
+  // doesn't end up committed or logged:
+  //   export VULCAN_WALLET_PASSWORD=...
+  walletName: strEnv("VULCAN_WALLET_NAME", ""),
+
+  // Phoenix Perpetuals markets, using Vulcan's symbol format: bare uppercase
+  // tickers, no "-PERP" suffix (e.g. "SOL", not "SOL-PERP"). Verified against
+  // docs.phoenix.trade's agent runtime contract, not guessed.
+  markets: strEnv("MARKETS", "SOL")
+    .split(",")
+    .map((s) => s.trim().toUpperCase()),
+
+  // Candle timeframe used for signal evaluation. Must be one of Vulcan's
+  // enumerated intervals: 1m, 5m, 15m, 1h, 4h, 1d.
+  candleInterval: strEnv("CANDLE_INTERVAL", "15m"),
+  candleLookback: numEnv("CANDLE_LOOKBACK", 200),
+
+  risk: {
+    // % of account equity risked on a single trade (position size is
+    // derived from this and the stop-loss distance -- see risk/riskManager.ts)
+    maxRiskPerTradePct: numEnv("MAX_RISK_PER_TRADE_PCT", 25),
+    maxConcurrentPositions: numEnv("MAX_CONCURRENT_POSITIONS", 3),
+    maxTotalExposurePct: numEnv("MAX_TOTAL_EXPOSURE_PCT", 80),
+    maxSingleAssetExposurePct: numEnv("MAX_SINGLE_ASSET_EXPOSURE_PCT", 75),
+    // Rolling 24h drawdown that halts new position entries.
+    dailyDrawdownHaltPct: numEnv("DAILY_DRAWDOWN_HALT_PCT", 90),
+    stopLossPct: numEnv("STOP_LOSS_PCT", 2.5),
+    // Position notional / equity. Phoenix Perpetuals sets leverage via
+    // market-level leverage tiers rather than a single per-order dial --
+    // this cap is enforced bot-side in riskManager.ts as a sanity check on
+    // top of whatever the market's own tiers allow, not a value sent to vulcan.
+    maxLeverage: numEnv("MAX_LEVERAGE", 5),
+    // If the funding rate on an open position's side moves against it by at
+    // least this many basis points (per 8h period), the thesis is treated as
+    // weakened and the position exits early, per the original trading rules.
+    fundingRateExitBps: numEnv("FUNDING_RATE_EXIT_BPS", 10),
+  },
+
+  sentiment: {
+    enabled: Boolean(process.env.X_API_BEARER_TOKEN),
+    bearerToken: process.env.X_API_BEARER_TOKEN ?? "",
+  },
+
+  // How often the main loop re-evaluates markets and open positions.
+  loopIntervalMs: numEnv("LOOP_INTERVAL_MS", 60_000),
+
+  // Paper-mode starting balance, only used the first time `vulcan paper
+  // init` is run (see execution/vulcanClient.ts ensureReady()).
+  paperStartingBalanceUsd: numEnv("PAPER_STARTING_BALANCE_USD", 10_000),
+};
+
+if (config.mode === "live" && !config.walletName) {
+  throw new Error(
+    "TRADING_MODE=live requires VULCAN_WALLET_NAME to be set (the wallet must already exist -- run `vulcan wallet create --name <name>` first)."
+  );
+}

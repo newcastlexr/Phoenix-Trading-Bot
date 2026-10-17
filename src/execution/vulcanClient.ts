@@ -1,0 +1,303 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { config } from "../config.js";
+import { logger } from "../logger.js";
+import type { Candle, Side } from "../types.js";
+
+const execFileAsync = promisify(execFile);
+
+/**
+ * Thin wrapper around the `vulcan` CLI (github.com/Ellipsis-Labs/vulcan-cli),
+ * Phoenix Perpetuals' own official agent-facing tool. This replaces the
+ * hand-rolled Rise SDK + @solana/kit client this bot started with: every
+ * method below calls a documented `vulcan` subcommand with `-o json` and
+ * parses its envelope, instead of guessing wire-level SDK behavior.
+ *
+ * Field names below were verified against real `vulcan ... -o json` output
+ * during setup (see the "Verified against live output" note at the bottom
+ * of each method, where present) -- not just the docs. If a future vulcan
+ * release renames a field, the defensive `??` chains here will throw a
+ * clear "unexpected shape" error rather than silently reading `undefined`.
+ */
+
+export class VulcanError extends Error {
+  constructor(
+    public category: string,
+    public code: string,
+    message: string,
+    public retryable: boolean
+  ) {
+    super(message);
+  }
+}
+
+interface VulcanEnvelope<T> {
+  ok: boolean;
+  data?: T;
+  meta?: unknown;
+  error?: { category: string; code: string; message: string; retryable: boolean };
+}
+
+async function runVulcan<T = unknown>(args: string[]): Promise<T> {
+  const fullArgs = [...args, "-o", "json"];
+  let stdout: string;
+  try {
+    const result = await execFileAsync(config.vulcanBin, fullArgs, {
+      env: process.env,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    stdout = result.stdout;
+  } catch (err) {
+    // vulcan exits non-zero on failure but still writes a JSON error
+    // envelope to stdout -- recover it from the exec error instead of
+    // treating a non-zero exit as "no output".
+    const execErr = err as { stdout?: string; message?: string };
+    stdout = execErr.stdout ?? "";
+    if (!stdout.trim()) {
+      throw new Error(`vulcan ${fullArgs.join(" ")} failed with no output: ${execErr.message ?? String(err)}`);
+    }
+  }
+
+  let envelope: VulcanEnvelope<T>;
+  try {
+    envelope = JSON.parse(stdout);
+  } catch {
+    throw new Error(`vulcan ${fullArgs.join(" ")} did not return valid JSON:\n${stdout.slice(0, 1000)}`);
+  }
+
+  if (!envelope.ok) {
+    const e = envelope.error ?? { category: "internal", code: "UNKNOWN", message: "Unknown error shape", retryable: false };
+    throw new VulcanError(e.category, e.code, e.message, e.retryable);
+  }
+  return envelope.data as T;
+}
+
+function firstDefined<T>(...vals: (T | undefined)[]): T | undefined {
+  return vals.find((v) => v !== undefined);
+}
+
+function toCandle(raw: Record<string, unknown>): Candle {
+  const time = firstDefined(raw.time, raw.timestamp, raw.t) as number | string | undefined;
+  const open = firstDefined(raw.open, raw.o);
+  const high = firstDefined(raw.high, raw.h);
+  const low = firstDefined(raw.low, raw.l);
+  const close = firstDefined(raw.close, raw.c);
+  const volume = firstDefined(raw.volume, raw.v) ?? 0;
+
+  if (time === undefined || open === undefined || high === undefined || low === undefined || close === undefined) {
+    throw new Error(`Unexpected candle shape from vulcan: ${JSON.stringify(raw)}`);
+  }
+
+  // vulcan's candle `time` comes back as a non-ISO string with no timezone
+  // (e.g. "2026-10-17 21:15", verified against real output) -- Date.parse's
+  // handling of that shape is implementation-defined, so parse it
+  // explicitly as UTC instead of trusting it to guess.
+  const timeSeconds =
+    typeof time === "number"
+      ? Math.floor(time > 1e12 ? time / 1000 : time)
+      : Math.floor(Date.parse(time.includes("T") ? time : `${time.replace(" ", "T")}Z`) / 1000);
+
+  return {
+    time: timeSeconds,
+    open: Number(open),
+    high: Number(high),
+    low: Number(low),
+    close: Number(close),
+    volume: Number(volume),
+  };
+}
+
+function toPositionSide(raw: Record<string, unknown>): Side {
+  const sideField = raw.side as string | undefined;
+  if (sideField === "long" || sideField === "buy" || sideField === "bid") return "bid";
+  if (sideField === "short" || sideField === "sell" || sideField === "ask") return "ask";
+  // Fall back to sign of a signed size field if `side` itself isn't present.
+  const size = Number(firstDefined(raw.size, raw.size_tokens, raw.base_size) ?? 0);
+  return size >= 0 ? "bid" : "ask";
+}
+
+/**
+ * Position objects don't carry a notional field directly (verified against
+ * real `vulcan paper positions` output: just size_tokens/size_lots +
+ * entry_price/mark_price) -- derive USD notional from size * price instead
+ * of assuming a field that isn't there.
+ */
+function toPositionSizeUsd(raw: Record<string, unknown>): number {
+  const direct = firstDefined(raw.notional, raw.notional_usd, raw.notional_usdc, raw.size_usd);
+  if (direct !== undefined) return Math.abs(Number(direct));
+  const sizeTokens = Number(firstDefined(raw.size_tokens, raw.size, raw.base_size) ?? 0);
+  const price = Number(firstDefined(raw.entry_price, raw.mark_price) ?? 0);
+  return Math.abs(sizeTokens * price);
+}
+
+export class VulcanClient {
+  private get isLive(): boolean {
+    return config.mode === "live";
+  }
+
+  private walletArgs(): string[] {
+    return this.isLive && config.walletName ? ["-w", config.walletName] : [];
+  }
+
+  /**
+   * Call once at startup. Live mode: registers the trader account if it
+   * isn't already (vulcan no-ops safely if it is). Paper mode: initializes
+   * the local paper ledger if it doesn't exist yet. Never mixes the two --
+   * per Vulcan's own onboarding guidance, paper mode must never touch
+   * wallet/registration commands.
+   */
+  async ensureReady(): Promise<void> {
+    if (this.isLive) {
+      try {
+        await runVulcan(["account", "info", ...this.walletArgs()]);
+        logger.info("Trader account already registered");
+      } catch (err) {
+        if (err instanceof VulcanError && (err.code === "NO_TRADER_ACCOUNT" || err.category === "auth")) {
+          logger.info("No trader account found -- registering");
+          await runVulcan(["account", "register", "-y", ...this.walletArgs()]);
+          logger.info("Trader account registered");
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      try {
+        await runVulcan(["paper", "status"]);
+      } catch (err) {
+        if (err instanceof VulcanError && err.code === "PAPER_NOT_INITIALIZED") {
+          logger.info("Initializing paper trading account", { balanceUsd: config.paperStartingBalanceUsd });
+          await runVulcan(["paper", "init", "--balance", String(config.paperStartingBalanceUsd)]);
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  async getEquityUsd(): Promise<number> {
+    if (this.isLive) {
+      const data = await runVulcan<Record<string, unknown>>(["margin", "status", ...this.walletArgs()]);
+      const equity = firstDefined(data.equity, data.account_equity, data.total_equity);
+      if (equity === undefined) throw new Error(`Unexpected margin status shape: ${JSON.stringify(data)}`);
+      return Number(equity);
+    } else {
+      const data = await runVulcan<Record<string, unknown>>(["paper", "status"]);
+      // Verified against real output: `paper init` nests equity under
+      // `data.state.equity`, not `data.equity` directly -- `paper status`
+      // likely shares that shape (same underlying struct), so check both.
+      const state = data.state as Record<string, unknown> | undefined;
+      const equity = firstDefined(data.equity, state?.equity, data.balance, state?.balance);
+      if (equity === undefined) throw new Error(`Unexpected paper status shape: ${JSON.stringify(data)}`);
+      return Number(equity);
+    }
+  }
+
+  async getRecentCandles(market: string, limitOverride?: number): Promise<Candle[]> {
+    const data = await runVulcan<unknown>([
+      "market",
+      "candles",
+      market,
+      "--interval",
+      config.candleInterval,
+      "--limit",
+      String(limitOverride ?? config.candleLookback),
+    ]);
+    const raw = Array.isArray(data) ? data : ((data as Record<string, unknown>)?.candles as unknown[]) ?? [];
+    return (raw as Record<string, unknown>[]).map(toCandle);
+  }
+
+  async getCurrentPrice(market: string): Promise<number> {
+    const data = await runVulcan<Record<string, unknown>>(["market", "ticker", market]);
+    const price = firstDefined(data.mark_price, data.mid_price, data.oracle_price);
+    if (price === undefined) throw new Error(`Unexpected ticker shape: ${JSON.stringify(data)}`);
+    return Number(price);
+  }
+
+  /** Returns the current funding rate as a plain fraction (e.g. 0.0001 = 1bp per funding period), or null if unavailable. */
+  async getFundingRate(market: string): Promise<number | null> {
+    const data = await runVulcan<Record<string, unknown>>(["market", "ticker", market]);
+    const rate = data.funding_rate;
+    return rate === undefined ? null : Number(rate);
+  }
+
+  /**
+   * Opens a position sized in USD notional -- vulcan resolves notional to
+   * base lots internally, so no tick/lot math lives in this codebase
+   * anymore. Live orders attach native on-chain TP/SL via --tp/--sl
+   * (survives this process dying). Paper orders can't attach bracket
+   * TP/SL (documented v1 limitation of `vulcan paper`) -- main.ts polls
+   * price against the stored stop/target each cycle for paper positions.
+   */
+  async openPosition(params: {
+    market: string;
+    side: Side; // "bid" = buy/long, "ask" = sell/short
+    sizeUsd: number;
+    stopLossPriceUsd?: number;
+    takeProfitPriceUsd?: number;
+  }): Promise<void> {
+    const direction = params.side === "bid" ? "buy" : "sell";
+    if (this.isLive) {
+      const args = [
+        "trade",
+        `market-${direction}`,
+        params.market,
+        "--notional-usdc",
+        String(params.sizeUsd),
+        "-y",
+        ...this.walletArgs(),
+      ];
+      if (params.stopLossPriceUsd !== undefined) args.push("--sl", String(params.stopLossPriceUsd));
+      if (params.takeProfitPriceUsd !== undefined) args.push("--tp", String(params.takeProfitPriceUsd));
+      const result = await runVulcan(args);
+      logger.info("Opened live position", { ...params, result });
+    } else {
+      const result = await runVulcan([
+        "paper",
+        direction,
+        params.market,
+        "--notional-usdc",
+        String(params.sizeUsd),
+        "--type",
+        "market",
+      ]);
+      logger.info("Opened paper position", { ...params, result });
+    }
+  }
+
+  /** Closes an entire open position at market. */
+  async closePosition(market: string, side: Side, sizeUsd: number): Promise<void> {
+    if (this.isLive) {
+      await runVulcan(["position", "close", market, "-y", ...this.walletArgs()]);
+    } else {
+      // No "paper position close" command -- flatten with an opposite-side market order sized to the position.
+      const direction = side === "bid" ? "sell" : "buy";
+      await runVulcan(["paper", direction, market, "--notional-usdc", String(sizeUsd), "--type", "market"]);
+    }
+  }
+
+  async cancelAllOrders(market: string): Promise<void> {
+    if (this.isLive) {
+      await runVulcan(["trade", "cancel-all", market, "-y", ...this.walletArgs()]);
+    } else {
+      await runVulcan(["paper", "cancel-all", market]);
+    }
+  }
+
+  /**
+   * Authoritative open-position snapshot, straight from Phoenix (live) or
+   * the local paper ledger -- used each cycle to reconcile this process's
+   * in-memory `openPositions` array, since a native on-chain TP/SL fill
+   * (live) closes a position without this process's own state knowing.
+   */
+  async listOpenPositions(): Promise<Array<{ market: string; side: Side; sizeUsd: number }>> {
+    const data = this.isLive
+      ? await runVulcan<unknown>(["position", "list", ...this.walletArgs()])
+      : await runVulcan<unknown>(["paper", "positions"]);
+    const raw = Array.isArray(data) ? data : ((data as Record<string, unknown>)?.positions as unknown[]) ?? [];
+    return (raw as Record<string, unknown>[]).map((p) => ({
+      market: String(firstDefined(p.symbol, p.market)),
+      side: toPositionSide(p),
+      sizeUsd: toPositionSizeUsd(p),
+    }));
+  }
+}

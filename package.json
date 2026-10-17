@@ -1,0 +1,21 @@
+{
+  "name": "phoenix-trading-bot",
+  "version": "0.2.0",
+  "description": "RSI/Fibonacci divergence trading bot for Phoenix Perpetuals (phoenix.trade) on Solana",
+  "main": "dist/main.js",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/main.js",
+    "dev": "tsx watch src/main.ts"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.0",
+    "winston": "^3.13.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "tsx": "^4.16.0",
+    "typescript": "^5.5.0"
+  }
+}
