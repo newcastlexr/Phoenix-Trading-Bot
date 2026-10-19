@@ -177,7 +177,15 @@ export class VulcanClient {
   async getEquityUsd(): Promise<number> {
     if (this.isLive) {
       const data = await runVulcan<Record<string, unknown>>(["margin", "status", ...this.walletArgs()]);
-      const equity = firstDefined(data.equity, data.account_equity, data.total_equity);
+      // Verified against real `vulcan margin status -o json` output on a
+      // freshly-funded live account: there's no `equity`/`account_equity`/
+      // `total_equity` field at all. `portfolio_value` is collateral +
+      // unrealized PnL (confirmed: collateral_balance=100, unrealized_pnl=0,
+      // portfolio_value=100 on a flat account with no open positions) --
+      // exactly what equity-based risk tracking (circuit breaker, position
+      // sizing) needs. Keeping the original guessed names as a fallback in
+      // case a future vulcan version adds one of them back.
+      const equity = firstDefined(data.portfolio_value, data.equity, data.account_equity, data.total_equity, data.effective_collateral);
       if (equity === undefined) throw new Error(`Unexpected margin status shape: ${JSON.stringify(data)}`);
       return Number(equity);
     } else {
