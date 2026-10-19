@@ -1,19 +1,36 @@
 import type { Candle, OpenPosition, TradeDecision } from "./types.js";
 import { findDivergence, findBullishFibAnchors, findBearishFibAnchors } from "./indicators/divergence.js";
-import { computeFibLevels, inBullishBuyZone, inBearishSellZone } from "./indicators/fibonacci.js";
+import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
 import { config } from "./config.js";
 
 /**
- * Entry logic per the rules: find RSI divergence, then use Fibonacci
- * retracement zones (anchored at the relevant swing) to time the actual
- * entry -- divergence alone isn't the trigger, price has to be back in
- * the 0.382-0.618 retracement zone too.
+ * Entry logic per the rules: RSI divergence alone is the entry trigger --
+ * the bot enters a market position the moment divergence is detected, no
+ * waiting for price to retrace into a Fib zone first. Fibonacci levels
+ * are used purely to locate where to take profit (the 1.382 "pink" and
+ * 2.272 "orange" extension targets below), not to time the entry.
+ *
+ * Divergence alone isn't enough to trade on, though: this also requires
+ * the EARLIER of the two compared pivots to have actually reached oversold
+ * (bullish) or overbought (bearish) -- see config.strategy. The later
+ * (confirming) pivot's RSI is expected to have already moved off that
+ * extreme, since that's what makes it a divergence; it's the earlier
+ * pivot that has to show the setup started from a genuine extreme. A
+ * divergence where even the earlier pivot stayed in the middle of the RSI
+ * range is weaker and gets held instead.
  */
 export function evaluateEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
-  const divergence = findDivergence(candles);
+  const divergence = findDivergence(candles, {
+    oversoldThreshold: config.strategy.rsiOversoldThreshold,
+    overboughtThreshold: config.strategy.rsiOverboughtThreshold,
+  });
   if (!divergence) {
-    return { market, action: "hold", reason: "No RSI divergence detected" };
+    return {
+      market,
+      action: "hold",
+      reason: `No RSI divergence detected (with confirmed oversold/overbought -- below ${config.strategy.rsiOversoldThreshold}/above ${config.strategy.rsiOverboughtThreshold})`,
+    };
   }
 
   if (divergence.type === "bullish") {
@@ -21,21 +38,17 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
     if (!anchors) return { market, action: "hold", reason: "Bullish divergence but no Fib anchors found" };
 
     const fib = computeFibLevels(candles[anchors.zeroIndex].low, candles[anchors.oneIndex].low);
-    if (!inBullishBuyZone(currentPrice, fib)) {
-      return {
-        market,
-        action: "hold",
-        reason: `Bullish divergence found but price ${currentPrice} is outside the 0.382-0.618 buy zone`,
-      };
-    }
-
     const stopLossPrice = computeStopLossPrice(currentPrice, "long");
     return {
       market,
       action: "enter_long",
-      reason: `Bullish RSI divergence at pivot ${divergence.priceAtPivot}, price retraced into 0.382-0.618 Fib zone`,
+      reason: `Bullish RSI divergence at pivot ${divergence.priceAtPivot} (RSI ${divergence.rsiAtPivot.toFixed(1)}, up from an oversold ${divergence.prevRsiAtPivot.toFixed(1)} at the prior low) -- entering immediately; Fib extensions set the take-profit targets`,
       stopLossPrice,
-      takeProfitPrice: fib.neg382,
+      // Partial exit at the 1.382 extension ("pink"), final exit at the
+      // 2.272 extension ("orange") -- see main.ts for how much is sold at
+      // each stage.
+      partialTakeProfitPrice: fib.neg382,
+      finalTakeProfitPrice: fib.neg1272,
     };
   }
 
@@ -44,21 +57,14 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
   if (!anchors) return { market, action: "hold", reason: "Bearish divergence but no Fib anchors found" };
 
   const fib = computeFibLevels(candles[anchors.zeroIndex].high, candles[anchors.oneIndex].high);
-  if (!inBearishSellZone(currentPrice, fib)) {
-    return {
-      market,
-      action: "hold",
-      reason: `Bearish divergence found but price ${currentPrice} is outside the 0.382-0.618 sell zone`,
-    };
-  }
-
   const stopLossPrice = computeStopLossPrice(currentPrice, "short");
   return {
     market,
     action: "enter_short",
-    reason: `Bearish RSI divergence at pivot ${divergence.priceAtPivot}, price retraced into 0.382-0.618 Fib zone`,
+    reason: `Bearish RSI divergence at pivot ${divergence.priceAtPivot} (RSI ${divergence.rsiAtPivot.toFixed(1)}, down from an overbought ${divergence.prevRsiAtPivot.toFixed(1)} at the prior high) -- entering immediately; Fib extensions set the take-profit targets`,
     stopLossPrice,
-    takeProfitPrice: fib.neg382,
+    partialTakeProfitPrice: fib.neg382,
+    finalTakeProfitPrice: fib.neg1272,
   };
 }
 

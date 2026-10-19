@@ -15,6 +15,13 @@ export interface DivergenceSignal {
   pivotIndex: number;
   priceAtPivot: number;
   rsiAtPivot: number;
+  // RSI at the earlier of the two compared pivots. This is the one that's
+  // checked against the oversold/overbought threshold -- by definition of
+  // divergence, rsiAtPivot (the later, confirming pivot) has already moved
+  // away from that extreme (higher than this for bullish, lower for
+  // bearish), so it's this earlier reading that shows the setup actually
+  // started from a genuine oversold/overbought extreme.
+  prevRsiAtPivot: number;
 }
 
 export interface FibLevels {
@@ -34,10 +41,23 @@ export interface FibLevels {
 export interface OpenPosition {
   market: string;
   side: Side;
-  size: number; // base asset size
+  size: number; // base asset size still open -- shrinks after a partial take-profit
+  originalSize: number; // base asset size at entry, kept for logging
   entryPrice: number;
+  // The real dollar amount committed to this position -- isolated margin
+  // collateral (notional / MAX_LEVERAGE), not the full leveraged notional.
+  // Used at the partial take-profit to size an exit that recovers exactly
+  // this amount (plus a small buffer), not an arbitrary fraction.
+  collateralUsd: number;
   stopLossPrice: number;
-  takeProfitPrice?: number;
+  // Two-stage take-profit: `partial` fires first (closing
+  // config.risk.partialTakeProfitPct of the position), `final` closes
+  // whatever's left once it's been hit. Vulcan's native --tp is a single
+  // price per order in both paper and live, so this scaled exit is
+  // entirely bot-managed rather than an on-chain bracket.
+  partialTakeProfitPrice?: number;
+  finalTakeProfitPrice?: number;
+  partialTaken: boolean;
   openedAt: number;
 }
 
@@ -47,5 +67,6 @@ export interface TradeDecision {
   reason: string;
   sizeUsd?: number;
   stopLossPrice?: number;
-  takeProfitPrice?: number;
+  partialTakeProfitPrice?: number;
+  finalTakeProfitPrice?: number;
 }

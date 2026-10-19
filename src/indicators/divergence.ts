@@ -14,7 +14,25 @@ import { computeRSI } from "./rsi.js";
  */
 export function findDivergence(
   candles: Candle[],
-  opts: { rsiPeriod?: number; pivotLookback?: number } = {}
+  opts: {
+    rsiPeriod?: number;
+    pivotLookback?: number;
+    // Extra confluence filter, opt-in: when set, a bullish divergence only
+    // counts if the EARLIER of the two compared lows was actually oversold
+    // (below this), and a bearish divergence only counts if the earlier of
+    // the two compared highs was actually overbought (above this). This
+    // checks the earlier pivot, not the later (confirming) one -- by
+    // definition of divergence the later pivot's RSI has already moved
+    // away from the extreme (it's higher than the earlier one for bullish,
+    // lower for bearish), so requiring *it* to still be past the threshold
+    // would reject exactly the signals this filter is meant to confirm.
+    // Left undefined, no filter is applied (the original behavior) --
+    // callers that want the filter (new entries) pass it explicitly;
+    // callers re-checking an existing position's thesis don't, so that
+    // check isn't silently changed by this.
+    oversoldThreshold?: number;
+    overboughtThreshold?: number;
+  } = {}
 ): DivergenceSignal | null {
   const rsiPeriod = opts.rsiPeriod ?? 14;
   const lookback = opts.pivotLookback ?? 5;
@@ -25,24 +43,28 @@ export function findDivergence(
 
   if (lowPivots.length >= 2) {
     const [prev, curr] = lowPivots.slice(-2);
-    if (curr.price < prev.price && curr.rsi > prev.rsi) {
+    const oversoldOk = opts.oversoldThreshold === undefined || prev.rsi < opts.oversoldThreshold;
+    if (curr.price < prev.price && curr.rsi > prev.rsi && oversoldOk) {
       return {
         type: "bullish",
         pivotIndex: curr.index,
         priceAtPivot: curr.price,
         rsiAtPivot: curr.rsi,
+        prevRsiAtPivot: prev.rsi,
       };
     }
   }
 
   if (highPivots.length >= 2) {
     const [prev, curr] = highPivots.slice(-2);
-    if (curr.price > prev.price && curr.rsi < prev.rsi) {
+    const overboughtOk = opts.overboughtThreshold === undefined || prev.rsi > opts.overboughtThreshold;
+    if (curr.price > prev.price && curr.rsi < prev.rsi && overboughtOk) {
       return {
         type: "bearish",
         pivotIndex: curr.index,
         priceAtPivot: curr.price,
         rsiAtPivot: curr.rsi,
+        prevRsiAtPivot: prev.rsi,
       };
     }
   }

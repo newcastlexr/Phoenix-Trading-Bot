@@ -228,12 +228,19 @@ export class VulcanClient {
    * TP/SL (documented v1 limitation of `vulcan paper`) -- main.ts polls
    * price against the stored stop/target each cycle for paper positions.
    */
+  /**
+   * Opens a position. No native --tp is attached: take-profit is a
+   * two-stage bot-managed exit (see main.ts / reducePosition below), and
+   * Vulcan's own --tp is a single price per order in both paper and live
+   * (verified against real `vulcan trade market-buy/sell --help` and
+   * `vulcan paper buy --help` output), so it can't express that split.
+   * --sl is still a native on-chain bracket in live mode, unchanged.
+   */
   async openPosition(params: {
     market: string;
     side: Side; // "bid" = buy/long, "ask" = sell/short
     sizeUsd: number;
     stopLossPriceUsd?: number;
-    takeProfitPriceUsd?: number;
   }): Promise<void> {
     const direction = params.side === "bid" ? "buy" : "sell";
     if (this.isLive) {
@@ -247,9 +254,17 @@ export class VulcanClient {
         ...this.walletArgs(),
       ];
       if (params.stopLossPriceUsd !== undefined) args.push("--sl", String(params.stopLossPriceUsd));
-      if (params.takeProfitPriceUsd !== undefined) args.push("--tp", String(params.takeProfitPriceUsd));
+      // Isolated margin: collateral is sized so notional/collateral equals
+      // MAX_LEVERAGE, making that config value an actually-enforced leverage
+      // cap (previously just a bot-side sanity check with no real lever to
+      // pull, since cross-margin orders don't take a leverage parameter --
+      // isolated collateral is what Phoenix actually uses to set it).
+      if (config.isolatedMargin) {
+        const collateralUsd = params.sizeUsd / config.risk.maxLeverage;
+        args.push("--isolated", "--collateral", collateralUsd.toFixed(2));
+      }
       const result = await runVulcan(args);
-      logger.info("Opened live position", { ...params, result });
+      logger.info("Opened live position", { ...params, result, isolatedMargin: config.isolatedMargin });
     } else {
       const result = await runVulcan([
         "paper",
@@ -272,6 +287,44 @@ export class VulcanClient {
       // No "paper position close" command -- flatten with an opposite-side market order sized to the position.
       const direction = side === "bid" ? "sell" : "buy";
       await runVulcan(["paper", direction, market, "--notional-usdc", String(sizeUsd), "--type", "market"]);
+    }
+  }
+
+  /**
+   * Closes part of an open position -- the partial take-profit exit.
+   * Live mode marks the order --reduce-only so it can only shrink the
+   * existing position, never flip or add to it (not yet verified against
+   * a real fill with --isolated collateral still attached -- worth
+   * watching the first time this fires once you're live). Paper mode has
+   * no reduce-only flag (verified against real `vulcan paper buy/sell
+   * --help` output), so a partial paper close is just a smaller
+   * opposite-side order -- the same mechanism the full close already uses.
+   */
+  async reducePosition(market: string, side: Side, reduceSizeUsd: number): Promise<void> {
+    const direction = side === "bid" ? "sell" : "buy"; // opposite side reduces the position
+    if (this.isLive) {
+      const result = await runVulcan([
+        "trade",
+        `market-${direction}`,
+        market,
+        "--notional-usdc",
+        String(reduceSizeUsd),
+        "--reduce-only",
+        "-y",
+        ...this.walletArgs(),
+      ]);
+      logger.info("Partially closed live position", { market, side, reduceSizeUsd, result });
+    } else {
+      const result = await runVulcan([
+        "paper",
+        direction,
+        market,
+        "--notional-usdc",
+        String(reduceSizeUsd),
+        "--type",
+        "market",
+      ]);
+      logger.info("Partially closed paper position", { market, side, reduceSizeUsd, result });
     }
   }
 

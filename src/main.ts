@@ -4,9 +4,16 @@ import { VulcanClient } from "./execution/vulcanClient.js";
 import { CircuitBreaker } from "./risk/circuitBreaker.js";
 import { sizePosition } from "./risk/riskManager.js";
 import { evaluateEntry, reevaluatePosition } from "./strategy.js";
+import { loadPositions, savePositions } from "./state/positionStore.js";
 import type { OpenPosition } from "./types.js";
 
-const openPositions: OpenPosition[] = [];
+// Loaded from positions-state.json if a previous run left anything open --
+// a restart with no persisted state used to begin blind to its own
+// already-open positions, which is what let the entry loop below
+// re-enter a market that already had a real (paper or live) position in
+// it. reconcilePositions() still runs every cycle on top of this to prune
+// anything vulcan no longer reports as open and sync sizes.
+const openPositions: OpenPosition[] = loadPositions();
 const circuitBreaker = new CircuitBreaker();
 
 async function main() {
@@ -31,7 +38,23 @@ async function main() {
   }
 }
 
+/**
+ * Thin wrapper so position state is always persisted after a cycle,
+ * whatever happened inside it -- a normal pass, an early return (circuit
+ * breaker tripped, or no new entries to check), or even a thrown error
+ * partway through. Whatever openPositions looks like at that point is
+ * what the next restart should remember, so this can't be skipped just
+ * because runCycleInner exited through one of its several return points.
+ */
 async function runCycle(vulcan: VulcanClient) {
+  try {
+    await runCycleInner(vulcan);
+  } finally {
+    savePositions(openPositions);
+  }
+}
+
+async function runCycleInner(vulcan: VulcanClient) {
   // --- 1. Reconcile in-memory position state against the authoritative
   // source (Phoenix's own position list in live mode, the local paper
   // ledger in paper mode). A native on-chain TP/SL fill, or a paper fill
@@ -53,26 +76,74 @@ async function runCycle(vulcan: VulcanClient) {
   }
 
   // --- 3. Re-evaluate existing positions ---
-  // Stop-loss/take-profit are native on-chain conditional orders in live
-  // mode (attached at entry -- see vulcanClient.openPosition), so Phoenix's
-  // own matching engine fires those, not this loop. Paper mode has no
-  // bracket-order equivalent, so this loop checks price against the stored
-  // stop/target directly. Either way, every cycle also re-checks whether
-  // the original entry thesis (divergence + funding) still holds.
+  // Stop-loss is still a native on-chain conditional order in live mode
+  // (attached at entry -- see vulcanClient.openPosition), so Phoenix's own
+  // matching engine fires that, not this loop; paper mode has no bracket
+  // equivalent, so this loop polls price against the stored stop directly.
+  // Take-profit is bot-managed in BOTH modes now (two-stage: partial, then
+  // final -- see reconcilePositions()/below for why). Every cycle also
+  // re-checks whether the original entry thesis (divergence + funding)
+  // still holds.
   for (const pos of [...openPositions]) {
     const currentPrice = await vulcan.getCurrentPrice(pos.market);
 
     if (config.mode === "paper") {
       const hitStop = pos.side === "bid" ? currentPrice <= pos.stopLossPrice : currentPrice >= pos.stopLossPrice;
-      const hitTarget =
-        pos.takeProfitPrice !== undefined &&
-        (pos.side === "bid" ? currentPrice >= pos.takeProfitPrice : currentPrice <= pos.takeProfitPrice);
       if (hitStop) {
         await flattenPosition(vulcan, pos, `paper stop-loss hit at ${currentPrice}`);
         continue;
       }
-      if (hitTarget) {
-        await flattenPosition(vulcan, pos, `paper take-profit hit at ${currentPrice}`);
+    }
+
+    // Stage 1: at the near Fib extension target ("pink"), recover the real
+    // collateral committed plus a chosen share of the profit earned so far
+    // -- not an arbitrary fraction of the position. Profit here is the
+    // leveraged PnL on the full notional (size * price delta), which for an
+    // isolated-margin position is exactly what the posted collateral is
+    // exposed to -- not just a return on the collateral itself. Whatever's
+    // left (the remaining share of profit, still in tokens) rides to the
+    // farther target.
+    if (!pos.partialTaken && pos.partialTakeProfitPrice !== undefined) {
+      const hitPartial =
+        pos.side === "bid" ? currentPrice >= pos.partialTakeProfitPrice : currentPrice <= pos.partialTakeProfitPrice;
+      if (hitPartial) {
+        const profitUsd =
+          pos.side === "bid"
+            ? pos.size * (currentPrice - pos.entryPrice)
+            : pos.size * (pos.entryPrice - currentPrice);
+        const recoveryTargetUsd =
+          pos.collateralUsd + Math.max(0, profitUsd) * (config.risk.profitShareAtPartialPct / 100);
+        const reduceTokens = Math.min(pos.size, recoveryTargetUsd / currentPrice);
+        const leavesDust = pos.size - reduceTokens <= pos.size * 0.01; // nothing meaningful left to let ride
+        if (leavesDust) {
+          await flattenPosition(
+            vulcan,
+            pos,
+            `take-profit hit at ${currentPrice} but recovering collateral + buffer would leave almost nothing to run -- closing in full`
+          );
+        } else {
+          const reduceSizeUsd = reduceTokens * currentPrice;
+          await vulcan.reducePosition(pos.market, pos.side, reduceSizeUsd);
+          pos.partialTaken = true;
+          logger.info("Partial take-profit hit -- recovered collateral + profit share, letting the rest ride", {
+            market: pos.market,
+            price: currentPrice,
+            collateralUsd: pos.collateralUsd,
+            profitUsd,
+            recoveredUsd: reduceSizeUsd,
+          });
+        }
+        continue; // re-read the actual remaining size next cycle via reconciliation before checking anything else
+      }
+    }
+
+    // Stage 2: once the risk-free runner is left, close it out at the
+    // farther Fib extension target ("orange").
+    if (pos.partialTaken && pos.finalTakeProfitPrice !== undefined) {
+      const hitFinal =
+        pos.side === "bid" ? currentPrice >= pos.finalTakeProfitPrice : currentPrice <= pos.finalTakeProfitPrice;
+      if (hitFinal) {
+        await flattenPosition(vulcan, pos, `final take-profit hit at ${currentPrice}`);
         continue;
       }
     }
@@ -127,16 +198,25 @@ async function runCycle(vulcan: VulcanClient) {
       side,
       sizeUsd: sizing.sizeUsd!,
       stopLossPriceUsd: decision.stopLossPrice,
-      takeProfitPriceUsd: decision.takeProfitPrice,
     });
+
+    // Real dollars committed = isolated margin collateral, not the full
+    // leveraged notional -- this is what the partial take-profit recovers.
+    // Mirrors the same notional/MAX_LEVERAGE math vulcanClient.openPosition
+    // uses to size the actual --collateral flag in live mode.
+    const collateralUsd = sizing.sizeUsd! / config.risk.maxLeverage;
 
     const position: OpenPosition = {
       market,
       side,
       size: sizing.sizeBaseAsset!,
+      originalSize: sizing.sizeBaseAsset!,
+      collateralUsd,
       entryPrice: currentPrice,
       stopLossPrice: decision.stopLossPrice!,
-      takeProfitPrice: decision.takeProfitPrice,
+      partialTakeProfitPrice: decision.partialTakeProfitPrice,
+      finalTakeProfitPrice: decision.finalTakeProfitPrice,
+      partialTaken: false,
       openedAt: Date.now(),
     };
     openPositions.push(position);
@@ -144,9 +224,15 @@ async function runCycle(vulcan: VulcanClient) {
     logDecision({
       market,
       action: decision.action,
-      inputs: { currentPrice, stopLossPrice: decision.stopLossPrice, takeProfitPrice: decision.takeProfitPrice },
+      inputs: {
+        currentPrice,
+        stopLossPrice: decision.stopLossPrice,
+        partialTakeProfitPrice: decision.partialTakeProfitPrice,
+        finalTakeProfitPrice: decision.finalTakeProfitPrice,
+        collateralUsd,
+      },
       sizeUsd: sizing.sizeUsd,
-      reasoning: decision.reason,
+      reasoning: sizing.reason ? `${decision.reason} (${sizing.reason})` : decision.reason,
     });
   }
 }
@@ -154,22 +240,35 @@ async function runCycle(vulcan: VulcanClient) {
 /**
  * Drops any in-memory position that the authoritative source (vulcan
  * position list / paper ledger) no longer shows as open -- e.g. a native
- * on-chain TP/SL fired since the last cycle. Doesn't add positions vulcan
- * reports that this process doesn't know about (that would mean trading
- * happened outside this bot, e.g. manually) -- it only ever removes stale
- * entries, never invents new ones.
+ * on-chain stop-loss fired since the last cycle. Also syncs `size` down to
+ * whatever vulcan actually reports still open, which is what picks up a
+ * partial take-profit fill from the previous cycle (reducePosition doesn't
+ * update pos.size itself -- this is the one place that trusts the
+ * authoritative source over this process's own arithmetic). Never invents
+ * a position vulcan reports that this process doesn't know about (that
+ * would mean trading happened outside this bot, e.g. manually).
  */
 async function reconcilePositions(vulcan: VulcanClient) {
   const live = await vulcan.listOpenPositions();
-  const stillOpen = (pos: OpenPosition) => live.some((p) => p.market === pos.market && p.side === pos.side);
 
   for (const pos of [...openPositions]) {
-    if (!stillOpen(pos)) {
+    const match = live.find((p) => p.market === pos.market && p.side === pos.side);
+    if (!match) {
       logger.info("Position no longer open per vulcan -- dropping stale local state", {
         market: pos.market,
         side: pos.side,
       });
       removePosition(pos);
+      continue;
+    }
+    const reportedSize = match.sizeUsd / pos.entryPrice;
+    if (Math.abs(reportedSize - pos.size) / pos.size > 0.01) {
+      logger.info("Syncing position size from vulcan (likely a partial take-profit fill)", {
+        market: pos.market,
+        previousSize: pos.size,
+        reportedSize,
+      });
+      pos.size = reportedSize;
     }
   }
 }
@@ -177,7 +276,20 @@ async function reconcilePositions(vulcan: VulcanClient) {
 async function flattenPosition(vulcan: VulcanClient, pos: OpenPosition, reason: string) {
   logger.info("Flattening position", { market: pos.market, side: pos.side, reason });
   await vulcan.cancelAllOrders(pos.market); // pull any resting stop/target first
-  const sizeUsd = pos.size * pos.entryPrice;
+  // Price the close in CURRENT market terms, not pos.entryPrice.
+  // closePosition sends this as a USD notional, and vulcan converts that
+  // back into tokens using ITS OWN current-price view at execution --
+  // pricing it off the stale entry price here meant the token amount
+  // vulcan actually bought/sold to satisfy that notional didn't match
+  // pos.size whenever price had moved since entry (which is always, on a
+  // profitable exit), leaving a small residual position on the OPPOSITE
+  // side instead of a clean flat. Found via two real paper trades: a
+  // short closed at a lower current price than its entry overshot the
+  // buy-back and left a small stray long (e.g. HYPE: 14.45 short closed by
+  // notional priced at the 79.552 entry while the market was at 79.143,
+  // bought back ~0.06 tokens too many).
+  const currentPrice = await vulcan.getCurrentPrice(pos.market);
+  const sizeUsd = pos.size * currentPrice;
   await vulcan.closePosition(pos.market, pos.side, sizeUsd);
   removePosition(pos);
 }

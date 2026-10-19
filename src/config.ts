@@ -57,6 +57,25 @@ export const config = {
   candleInterval: strEnv("CANDLE_INTERVAL", "15m"),
   candleLookback: numEnv("CANDLE_LOOKBACK", 200),
 
+  strategy: {
+    // Extra confluence filter on the entry signal itself: a bullish
+    // divergence only triggers a trade if RSI was actually oversold (below
+    // this) at the pivot, and a bearish divergence only triggers one if
+    // RSI was actually overbought (above this) at the pivot. A divergence
+    // that forms without RSI reaching either extreme is weaker and gets
+    // held instead of traded. Classic thresholds: 30 / 70.
+    rsiOversoldThreshold: numEnv("RSI_OVERSOLD_THRESHOLD", 30),
+    rsiOverboughtThreshold: numEnv("RSI_OVERBOUGHT_THRESHOLD", 70),
+  },
+
+  // Isolated margin caps a position's risk to its own posted collateral
+  // instead of the whole account -- on by default per your own choice.
+  // Live-only: verified against real `vulcan trade market-buy/sell --help`
+  // output that --isolated/--collateral exist there, and against real
+  // `vulcan paper buy --help` output that paper mode has neither flag, so
+  // paper trades can't actually simulate isolated vs. cross margin.
+  isolatedMargin: strEnv("ISOLATED_MARGIN", "true").trim().toLowerCase() !== "false",
+
   risk: {
     // % of account equity risked on a single trade (position size is
     // derived from this and the stop-loss distance -- see risk/riskManager.ts)
@@ -76,6 +95,13 @@ export const config = {
     // least this many basis points (per 8h period), the thesis is treated as
     // weakened and the position exits early, per the original trading rules.
     fundingRateExitBps: numEnv("FUNDING_RATE_EXIT_BPS", 10),
+    // At the first (nearer) Fib extension target, the bot recovers the real
+    // collateral committed (not the full leveraged notional) plus this %
+    // share of the profit earned so far -- e.g. with $1,000 collateral at
+    // 4x and price up 10% (profit = $400), 50 means it pulls back
+    // 1000 + 0.50*400 = $1,200 and lets the remaining $200 of profit ride
+    // (in tokens, not locked-in cash) to the farther Fib extension target.
+    profitShareAtPartialPct: numEnv("PROFIT_SHARE_AT_PARTIAL_PCT", 50),
   },
 
   sentiment: {

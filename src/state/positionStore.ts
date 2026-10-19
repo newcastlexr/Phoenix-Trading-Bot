@@ -1,0 +1,56 @@
+import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import type { OpenPosition } from "../types.js";
+import { logger } from "../logger.js";
+
+/**
+ * Where this process's own view of open positions is persisted, so a
+ * restart doesn't start from a blank slate. This file is written only by
+ * this bot and read only by this bot -- that's what makes it safe to
+ * trust on reload without re-verifying the stop-loss/take-profit targets
+ * against anything: if a position is in here, this bot itself computed
+ * those targets on some earlier run and already placed the real order.
+ *
+ * This fixes a real gap found during paper testing: with no persisted
+ * state, every restart began with an empty `openPositions` array, so a
+ * restart while a position was still open had no way of knowing it
+ * already existed -- the entry loop's "already in this market, skip"
+ * check only works against positions this process remembers, and on a
+ * cold start it remembers nothing. Two restarts 2.5 minutes apart on the
+ * same live divergence signal is exactly how that produced a doubled
+ * SILVER position in paper mode; in live mode the same gap would double
+ * real exposure on every crash/restart.
+ */
+const STATE_FILE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "positions-state.json");
+
+export function loadPositions(): OpenPosition[] {
+  if (!existsSync(STATE_FILE)) return [];
+  try {
+    const raw = readFileSync(STATE_FILE, "utf-8");
+    const positions = JSON.parse(raw) as OpenPosition[];
+    if (positions.length > 0) {
+      logger.info("Loaded persisted position state from a previous run", {
+        count: positions.length,
+        markets: positions.map((p) => p.market),
+      });
+    }
+    return positions;
+  } catch (err) {
+    logger.error(
+      "Failed to load persisted position state -- starting with no tracked positions (this process may now be blind to real open positions until the next manual check)",
+      { error: err instanceof Error ? err.message : String(err) }
+    );
+    return [];
+  }
+}
+
+export function savePositions(positions: OpenPosition[]): void {
+  try {
+    writeFileSync(STATE_FILE, JSON.stringify(positions, null, 2));
+  } catch (err) {
+    logger.error("Failed to persist position state -- a restart before this succeeds would lose track of open positions", {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}

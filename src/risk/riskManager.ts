@@ -18,8 +18,16 @@ export interface SizingResult {
 
 /**
  * Computes position size from risk %, not a round-number guess: risk
- * amount / stop distance = size. Also enforces the concurrency, total
- * exposure, and per-asset exposure limits from config before approving.
+ * amount / stop distance = size. That risk-based size is a starting
+ * point, not the final answer -- a tight stop relative to the risk %
+ * can imply a notional far bigger than the leverage/exposure caps allow
+ * (e.g. 16.5% risk / 2.5% stop = 6.6x equity notional, before any cap is
+ * even applied). Rather than rejecting the trade outright whenever that
+ * happens, this shrinks the size down to whatever room the concurrency,
+ * total-exposure, per-asset-exposure, and leverage limits still have --
+ * never grows it past the risk-based figure. Only a genuine zero-room
+ * case (already at max positions, or no room left under any cap) is
+ * actually rejected.
  */
 export function sizePosition(input: SizingInput): SizingResult {
   const { equityUsd, entryPrice, stopLossPrice, openPositions, market } = input;
@@ -35,43 +43,42 @@ export function sizePosition(input: SizingInput): SizingResult {
   }
 
   const riskUsd = equityUsd * (r.maxRiskPerTradePct / 100);
-  const sizeUsd = riskUsd / stopDistancePct;
-  const sizeBaseAsset = sizeUsd / entryPrice;
+  const riskBasedSizeUsd = riskUsd / stopDistancePct;
 
   const currentExposureUsd = openPositions.reduce((sum, p) => sum + p.size * p.entryPrice, 0);
-  const totalExposureAfter = currentExposureUsd + sizeUsd;
-  const maxTotalExposureUsd = equityUsd * (r.maxTotalExposurePct / 100);
-  if (totalExposureAfter > maxTotalExposureUsd) {
-    return {
-      allowed: false,
-      reason: `Would exceed max total exposure (${r.maxTotalExposurePct}% of equity)`,
-    };
-  }
+  const roomUnderTotalExposureUsd = equityUsd * (r.maxTotalExposurePct / 100) - currentExposureUsd;
 
   const currentAssetExposureUsd = openPositions
     .filter((p) => p.market === market)
     .reduce((sum, p) => sum + p.size * p.entryPrice, 0);
-  const assetExposureAfter = currentAssetExposureUsd + sizeUsd;
-  const maxAssetExposureUsd = equityUsd * (r.maxSingleAssetExposurePct / 100);
-  if (assetExposureAfter > maxAssetExposureUsd) {
-    return {
-      allowed: false,
-      reason: `Would exceed max single-asset exposure (${r.maxSingleAssetExposurePct}% of equity) for ${market}`,
-    };
-  }
+  const roomUnderAssetExposureUsd = equityUsd * (r.maxSingleAssetExposurePct / 100) - currentAssetExposureUsd;
 
   // Leverage cap: total notional exposure / equity. Phoenix sets actual
   // tradeable leverage via per-market tiers, not a value this bot sends --
   // this is a bot-side sanity ceiling on top of whatever the market allows.
-  const impliedLeverage = totalExposureAfter / equityUsd;
-  if (impliedLeverage > r.maxLeverage) {
+  // The room THIS trade has under it is maxLeverage*equity minus whatever
+  // notional is already open.
+  const roomUnderLeverageUsd = equityUsd * r.maxLeverage - currentExposureUsd;
+
+  const sizeUsd = Math.min(riskBasedSizeUsd, roomUnderTotalExposureUsd, roomUnderAssetExposureUsd, roomUnderLeverageUsd);
+
+  if (sizeUsd <= 0) {
     return {
       allowed: false,
-      reason: `Would exceed max leverage (${r.maxLeverage}x) -- implied ${impliedLeverage.toFixed(2)}x`,
+      reason: "No room left for this market under the exposure/leverage caps",
     };
   }
 
-  return { allowed: true, sizeBaseAsset, sizeUsd };
+  const sizeBasedOnRisk = sizeUsd >= riskBasedSizeUsd - 1e-9; // essentially equal -- no cap bound it
+  const sizeBaseAsset = sizeUsd / entryPrice;
+  return {
+    allowed: true,
+    sizeBaseAsset,
+    sizeUsd,
+    reason: sizeBasedOnRisk
+      ? undefined
+      : `Sized down from the risk-based ${riskBasedSizeUsd.toFixed(2)} USD to ${sizeUsd.toFixed(2)} USD to stay within the exposure/leverage caps`,
+  };
 }
 
 export function computeStopLossPrice(entryPrice: number, side: "long" | "short"): number {
