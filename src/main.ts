@@ -5,6 +5,7 @@ import { CircuitBreaker } from "./risk/circuitBreaker.js";
 import { sizePosition } from "./risk/riskManager.js";
 import { evaluateEntry, reevaluatePosition } from "./strategy.js";
 import { loadPositions, savePositions } from "./state/positionStore.js";
+import { notifyDiscord } from "./notify/discord.js";
 import type { OpenPosition } from "./types.js";
 
 // Loaded from positions-state.json if a previous run left anything open --
@@ -69,6 +70,9 @@ async function runCycleInner(vulcan: VulcanClient) {
 
   if (justTripped) {
     logger.error("Flattening all positions and halting -- circuit breaker tripped. Awaiting human review.");
+    void notifyDiscord(
+      `🛑 **CIRCUIT BREAKER TRIPPED** -- flattening all open positions and halting new entries. The bot needs a human to review and restart it; it will not resume on its own.`
+    );
     for (const pos of [...openPositions]) {
       await flattenPosition(vulcan, pos, "circuit breaker tripped");
     }
@@ -132,6 +136,9 @@ async function runCycleInner(vulcan: VulcanClient) {
             profitUsd,
             recoveredUsd: reduceSizeUsd,
           });
+          void notifyDiscord(
+            `🟡 **${pos.market} partial take-profit hit** @ $${currentPrice} -- recovered $${reduceSizeUsd.toFixed(2)} (collateral + profit share), letting the rest ride to the final target`
+          );
         }
         continue; // re-read the actual remaining size next cycle via reconciliation before checking anything else
       }
@@ -200,6 +207,10 @@ async function runCycleInner(vulcan: VulcanClient) {
       stopLossPriceUsd: decision.stopLossPrice,
     });
 
+    void notifyDiscord(
+      `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${sizing.sizeUsd!.toFixed(2)} notional, stop $${decision.stopLossPrice?.toFixed(4)}, targets $${decision.partialTakeProfitPrice?.toFixed(4)} / $${decision.finalTakeProfitPrice?.toFixed(4)}\n${decision.reason}`
+    );
+
     // Real dollars committed = isolated margin collateral, not the full
     // leveraged notional -- this is what the partial take-profit recovers.
     // Mirrors the same notional/MAX_LEVERAGE math vulcanClient.openPosition
@@ -258,6 +269,15 @@ async function reconcilePositions(vulcan: VulcanClient) {
         market: pos.market,
         side: pos.side,
       });
+      // This path means the position closed WITHOUT this process calling
+      // closePosition/reducePosition itself -- in live mode, that's almost
+      // always the native on-chain stop-loss firing (it's a bracket order
+      // attached at entry, so Phoenix's own matching engine executes it,
+      // not this bot). No other code path announces that, so it needs its
+      // own notification here or a live stop-loss fill would pass silently.
+      void notifyDiscord(
+        `⚠️ **${pos.market} ${pos.side === "bid" ? "long" : "short"} closed on its own** -- no longer open per vulcan, most likely the on-chain stop-loss firing. Worth checking \`vulcan margin status\`/fills to see where it landed.`
+      );
       removePosition(pos);
       continue;
     }
@@ -291,6 +311,11 @@ async function flattenPosition(vulcan: VulcanClient, pos: OpenPosition, reason: 
   const currentPrice = await vulcan.getCurrentPrice(pos.market);
   const sizeUsd = pos.size * currentPrice;
   await vulcan.closePosition(pos.market, pos.side, sizeUsd);
+  const pnlUsd =
+    pos.side === "bid" ? pos.size * (currentPrice - pos.entryPrice) : pos.size * (pos.entryPrice - currentPrice);
+  void notifyDiscord(
+    `🔴 **Closed ${pos.market} ${pos.side === "bid" ? "long" : "short"}** @ $${currentPrice} -- ${pnlUsd >= 0 ? "profit" : "loss"} ~$${Math.abs(pnlUsd).toFixed(2)} on this leg. ${reason}`
+  );
   removePosition(pos);
 }
 

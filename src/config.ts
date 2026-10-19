@@ -109,6 +109,15 @@ export const config = {
     bearerToken: process.env.X_API_BEARER_TOKEN ?? "",
   },
 
+  // Optional: posts a message to this Discord webhook URL whenever the bot
+  // opens a position, takes a partial/final profit, closes one itself, or
+  // notices (via reconciliation) that a position vanished on its own --
+  // e.g. a native on-chain stop-loss firing in live mode, which no other
+  // code path here would otherwise announce. Leave unset to disable --
+  // notify/discord.ts always no-ops quietly and never throws into the
+  // trading loop if this is blank or the webhook is down.
+  discordWebhookUrl: strEnv("DISCORD_WEBHOOK_URL", ""),
+
   // How often the main loop re-evaluates markets and open positions.
   loopIntervalMs: numEnv("LOOP_INTERVAL_MS", 60_000),
 
