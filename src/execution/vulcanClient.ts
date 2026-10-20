@@ -67,7 +67,11 @@ async function runVulcan<T = unknown>(args: string[]): Promise<T> {
 
   if (!envelope.ok) {
     const e = envelope.error ?? { category: "internal", code: "UNKNOWN", message: "Unknown error shape", retryable: false };
-    throw new VulcanError(e.category, e.code, e.message, e.retryable);
+    // Prefix with the exact command that failed -- without this, every
+    // failure (wallet decryption, market-data lookup, order placement,
+    // etc.) looks identical in the logs and there's no way to tell which
+    // step actually triggered it.
+    throw new VulcanError(e.category, e.code, `[vulcan ${fullArgs.join(" ")}] ${e.message}`, e.retryable);
   }
   return envelope.data as T;
 }
