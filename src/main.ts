@@ -3,7 +3,7 @@ import { logger, logDecision } from "./logger.js";
 import { VulcanClient } from "./execution/vulcanClient.js";
 import { CircuitBreaker } from "./risk/circuitBreaker.js";
 import { sizePosition } from "./risk/riskManager.js";
-import { evaluateEntry, reevaluatePosition } from "./strategy.js";
+import { evaluateEntry, reevaluatePosition, targetsNotBeyondEntry } from "./strategy.js";
 import { loadPositions, savePositions } from "./state/positionStore.js";
 import { notifyDiscord } from "./notify/discord.js";
 import type { OpenPosition } from "./types.js";
@@ -23,6 +23,7 @@ const untrackedWarned = new Set<string>();
 async function main() {
   const vulcan = new VulcanClient();
   await vulcan.ensureReady();
+  releasePositionsWithInvalidTargets();
 
   logger.info("Bot starting", {
     // Render sets RENDER_GIT_COMMIT -- lets the logs prove which code is running.
@@ -362,6 +363,41 @@ async function flattenPosition(vulcan: VulcanClient, pos: OpenPosition, reason: 
     `🔴 **Closed ${pos.market} ${pos.side === "bid" ? "long" : "short"}** @ $${currentPrice} -- ${pnlUsd >= 0 ? "profit" : "loss"} ~$${Math.abs(pnlUsd).toFixed(2)} on this leg. ${reason}`
   );
   removePosition(pos);
+}
+
+/**
+ * Positions opened before the take-profit guard existed can carry targets
+ * on the wrong side of their own entry (first live case: MORPHO long at
+ * $2.4349 with targets $2.4268 / $2.4280). Managing those would "take
+ * profit" at a loss. Stop tracking them instead: the on-chain stop-loss
+ * stays in place, the entry guard keeps the bot from adding to them, and
+ * the owner can set a real take-profit on phoenix.trade.
+ */
+function releasePositionsWithInvalidTargets() {
+  let released = false;
+  for (const pos of [...openPositions]) {
+    if (pos.partialTakeProfitPrice === undefined || pos.finalTakeProfitPrice === undefined) continue;
+    const problem = targetsNotBeyondEntry(
+      pos.side === "bid" ? "long" : "short",
+      pos.entryPrice,
+      pos.partialTakeProfitPrice,
+      pos.finalTakeProfitPrice
+    );
+    if (!problem) continue;
+    removePosition(pos);
+    released = true;
+    untrackedWarned.add(pos.market); // this message replaces the generic untracked-position one
+    logger.warn("Released position with invalid take-profit targets -- no longer bot-managed", {
+      market: pos.market,
+      entryPrice: pos.entryPrice,
+      partialTakeProfitPrice: pos.partialTakeProfitPrice,
+      finalTakeProfitPrice: pos.finalTakeProfitPrice,
+    });
+    void notifyDiscord(
+      `⚠️ **${pos.market} ${pos.side === "bid" ? "long" : "short"}: bot has stopped managing it.** Its take-profit targets ($${pos.partialTakeProfitPrice} / $${pos.finalTakeProfitPrice}) were on the wrong side of its $${pos.entryPrice} entry (a bug, now fixed), so the bot would have "taken profit" at a loss. Your stop-loss on Phoenix is still active -- set a take-profit on phoenix.trade if you want one.`
+    );
+  }
+  if (released) savePositions(openPositions);
 }
 
 function removePosition(pos: OpenPosition) {
