@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import type { OpenPosition } from "../types.js";
 import { logger } from "../logger.js";
+import { config } from "../config.js";
 
 /**
  * Where this process's own view of open positions is persisted, so a
@@ -23,24 +24,28 @@ import { logger } from "../logger.js";
  * SILVER position in paper mode; in live mode the same gap would double
  * real exposure on every crash/restart.
  */
-const LEGACY_STATE_FILE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "positions-state.json");
-
 // The project folder is wiped on every Render deploy/restart, so a state
 // file there never actually survived the restarts it exists for. vulcan's
 // own data folder (~/.vulcan) is a persistent disk on Render -- the reason
 // the wallet survives deploys -- so keep this bot's state beside it.
 // POSITIONS_STATE_FILE overrides; falls back to the project folder when
 // ~/.vulcan doesn't exist (e.g. a dev machine without vulcan set up).
+//
+// One file PER MODE: paper and live positions must never mix. With a
+// single file, switching TRADING_MODE from paper to live loaded a
+// simulated $1,150 NBIS position as if it were real, and the bot would
+// have managed the real (much smaller) NBIS position with the paper
+// entry's collateral and targets.
 const VULCAN_DIR = join(homedir(), ".vulcan");
+const PROJECT_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const STATE_FILE =
   process.env.POSITIONS_STATE_FILE ||
-  (existsSync(VULCAN_DIR) ? join(VULCAN_DIR, "trading-bot-positions.json") : LEGACY_STATE_FILE);
+  join(existsSync(VULCAN_DIR) ? VULCAN_DIR : PROJECT_DIR, `trading-bot-positions-${config.mode}.json`);
 
 export function loadPositions(): OpenPosition[] {
-  const source = existsSync(STATE_FILE) ? STATE_FILE : existsSync(LEGACY_STATE_FILE) ? LEGACY_STATE_FILE : null;
-  if (!source) return [];
+  if (!existsSync(STATE_FILE)) return [];
   try {
-    const raw = readFileSync(source, "utf-8");
+    const raw = readFileSync(STATE_FILE, "utf-8");
     const positions = JSON.parse(raw) as OpenPosition[];
     if (positions.length > 0) {
       logger.info("Loaded persisted position state from a previous run", {
