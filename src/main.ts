@@ -440,6 +440,9 @@ async function placeNativeTakeProfits(
   if (pos.partialTakeProfitPrice === undefined || pos.finalTakeProfitPrice === undefined) return "failed";
   try {
     if (!live) throw new Error("position not in Phoenix's position list yet");
+    // Size the first stage from the margin Phoenix actually holds, not the
+    // bot's own record of what it asked for -- they can differ.
+    if (live.collateralUsd !== undefined) pos.collateralUsd = live.collateralUsd;
     const plan = planTakeProfits({
       side: pos.side,
       entryPrice: pos.entryPrice,

@@ -182,6 +182,8 @@ export interface LivePosition {
   sizeTokens: number;
   /** Decimal places vulcan prints the size with ("0.200" -> 3) -- the market's lot precision. */
   sizeDecimals: number;
+  /** Isolated positions: the collateral actually sitting in the position's subaccount, per Phoenix. */
+  collateralUsd?: number;
 }
 
 export function parsePositionList(data: unknown): LivePosition[] {
@@ -195,12 +197,17 @@ export function parsePositionList(data: unknown): LivePosition[] {
     const rawSize = firstDefined(p.size, p.size_tokens, p.base_size);
     const sizeStr = String(rawSize ?? "");
     const dot = sizeStr.indexOf(".");
+    // Real margin behind an isolated position. Can differ from what the
+    // bot asked for at entry (live TAO: bot recorded ~$3.10, Phoenix held
+    // $6.94 at 3x), and it's what the first take-profit must recover.
+    const collateral = toNumber(firstDefined(p.subaccount_collateral, p.initial_margin));
     return {
       market,
       side: toPositionSide(p),
       sizeUsd: toPositionSizeUsd(p),
       sizeTokens: Math.abs(toNumber(rawSize)),
       sizeDecimals: dot >= 0 ? sizeStr.length - dot - 1 : 0,
+      collateralUsd: Number.isFinite(collateral) && collateral > 0 ? collateral : undefined,
     };
   });
 }
