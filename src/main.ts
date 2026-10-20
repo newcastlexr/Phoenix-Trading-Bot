@@ -16,12 +16,17 @@ import type { OpenPosition } from "./types.js";
 // anything vulcan no longer reports as open and sync sizes.
 const openPositions: OpenPosition[] = loadPositions();
 const circuitBreaker = new CircuitBreaker();
+// Markets already announced as having an untracked open position, so the
+// Discord warning fires once per position rather than every cycle.
+const untrackedWarned = new Set<string>();
 
 async function main() {
   const vulcan = new VulcanClient();
   await vulcan.ensureReady();
 
   logger.info("Bot starting", {
+    // Render sets RENDER_GIT_COMMIT -- lets the logs prove which code is running.
+    commit: process.env.RENDER_GIT_COMMIT?.slice(0, 7) ?? "unknown",
     mode: config.mode,
     markets: config.markets,
     candleInterval: config.candleInterval,
@@ -61,7 +66,7 @@ async function runCycleInner(vulcan: VulcanClient) {
   // ledger in paper mode). A native on-chain TP/SL fill, or a paper fill
   // from a previous run, closes a position without this array knowing --
   // drop anything we're tracking that isn't actually open anymore.
-  await reconcilePositions(vulcan);
+  const livePositions = await reconcilePositions(vulcan);
 
   // --- 2. Equity + circuit breaker check ---
   const equityUsd = await vulcan.getEquityUsd();
@@ -170,6 +175,23 @@ async function runCycleInner(vulcan: VulcanClient) {
   for (const market of config.markets) {
     if (openPositions.some((p) => p.market === market)) continue; // already in this market
 
+    // Second, independent guard: never enter a market Phoenix/the paper
+    // ledger says already has an open position, whatever this process
+    // remembers. Local memory has been wrong before (lost on restart; and
+    // the " [iso]" symbol mismatch made it forget a live position every
+    // cycle, stacking three NBIS buys) -- the exchange's own list is the
+    // authority on what's actually open.
+    if (livePositions.some((p) => p.market === market)) {
+      if (!untrackedWarned.has(market)) {
+        untrackedWarned.add(market);
+        logger.warn("Open position this bot isn't tracking -- not adding to it, and not managing its take-profit", { market });
+        void notifyDiscord(
+          `⚠️ **${market}: open position the bot isn't tracking** -- it won't add to it or manage its take-profit. Any stop-loss already on Phoenix stays active. Manage or close it on phoenix.trade.`
+        );
+      }
+      continue;
+    }
+
     const candles = await vulcan.getRecentCandles(market);
     const currentPrice = candles[candles.length - 1]?.close;
     if (!currentPrice) continue;
@@ -261,6 +283,9 @@ async function runCycleInner(vulcan: VulcanClient) {
  */
 async function reconcilePositions(vulcan: VulcanClient) {
   const live = await vulcan.listOpenPositions();
+  // Once a market's position is gone, allow a fresh untracked-position
+  // warning if one ever appears there again.
+  for (const m of [...untrackedWarned]) if (!live.some((p) => p.market === m)) untrackedWarned.delete(m);
 
   for (const pos of [...openPositions]) {
     const match = live.find((p) => p.market === pos.market && p.side === pos.side);
@@ -282,7 +307,9 @@ async function reconcilePositions(vulcan: VulcanClient) {
       continue;
     }
     const reportedSize = match.sizeUsd / pos.entryPrice;
-    if (Math.abs(reportedSize - pos.size) / pos.size > 0.01) {
+    // Only sync from a usable reading -- a 0/NaN size from an unexpected
+    // field name must never overwrite a real position's size.
+    if (Number.isFinite(reportedSize) && reportedSize > 0 && Math.abs(reportedSize - pos.size) / pos.size > 0.01) {
       logger.info("Syncing position size from vulcan (likely a partial take-profit fill)", {
         market: pos.market,
         previousSize: pos.size,
@@ -291,6 +318,7 @@ async function reconcilePositions(vulcan: VulcanClient) {
       pos.size = reportedSize;
     }
   }
+  return live;
 }
 
 async function flattenPosition(vulcan: VulcanClient, pos: OpenPosition, reason: string) {

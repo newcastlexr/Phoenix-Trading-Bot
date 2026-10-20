@@ -64,7 +64,14 @@ VULCAN_WALLET_NAME=trading-bot
 ```
 
 And export the wallet password in whatever shell/service environment runs
-the bot unattended (never write it into `.env`):
+the bot unattended (never write it into `.env`). **Use only letters and
+digits** -- a `$` was silently altered on its way into Render's
+environment, so the bot couldn't decrypt the wallet and every trade
+failed. The bot now runs `vulcan auth login` at startup and exits loudly
+if the password is wrong.
+**Import the wallet only after this variable is set:** `vulcan wallet
+import` encrypts with `VULCAN_WALLET_PASSWORD` when it's present, without
+prompting.
 ```bash
 export VULCAN_WALLET_PASSWORD=...
 ```
@@ -86,7 +93,8 @@ SDK calls:**
 - Funding-rate-aware early exit (`vulcan market ticker`'s `funding_rate` field), which was a stubbed TODO in the original Rise-SDK version
 - Each cycle reconciles in-memory position state against `vulcan position list` (live) / `vulcan paper positions` (paper), so a native on-chain TP/SL fill no longer leaves this process pointing at a stale position
 - **Optional Discord notifications** (`DISCORD_WEBHOOK_URL`): when set, posts a message on every entry, partial/final take-profit, bot-initiated close, and circuit-breaker trip -- plus one case nothing else announces: a position closing on its own between cycles, which in live mode almost always means the native on-chain stop-loss fired. Leave unset to run silently; a bad or unreachable webhook is swallowed and logged, never thrown into the trading loop.
-- **Open positions survive a restart.** `positions-state.json` (in the project root) is written after every cycle and reloaded on startup -- found necessary during paper testing, where two restarts a couple minutes apart both caught the same live divergence signal and both bought in, because the second restart had no memory that the first one had already opened a position. Each restart now resumes from exactly what it had open before, and reconciliation still prunes/syncs it against vulcan's own authoritative state every cycle on top of that.
+- **Never stacks into a market that's already open.** Before any entry, the bot checks Phoenix's own position list, not just its memory. vulcan reports isolated positions as `SYMBOL [iso]`; matching that against the bare ticker is what once made the bot forget a live NBIS position every cycle and buy it three times. A position the bot isn't tracking gets one Discord warning and is left alone (no adding, no bot-managed take-profit; its on-chain stop-loss still applies).
+- **Open positions survive a restart.** `~/.vulcan/trading-bot-positions.json` (override with `POSITIONS_STATE_FILE`) is written after every cycle and reloaded on startup. It lives beside vulcan's data because that folder is a persistent disk on Render; the project folder is wiped on every deploy, so the old project-root file never actually survived a restart there. This persistence was first added -- found necessary during paper testing, where two restarts a couple minutes apart both caught the same live divergence signal and both bought in, because the second restart had no memory that the first one had already opened a position. Each restart now resumes from exactly what it had open before, and reconciliation still prunes/syncs it against vulcan's own authoritative state every cycle on top of that.
 
 **Needs your own verification before it's real:**
 - **Exact JSON field names**: `src/execution/vulcanClient.ts` parses vulcan's `-o json` output defensively (tries a couple of likely field names per response), but was written against the documented command reference, not a line-by-line diff of real output for every command. Run the bot in paper mode and watch the logs for "Unexpected ... shape" errors, which point at exactly which field name needs adjusting.

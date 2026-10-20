@@ -124,12 +124,33 @@ function toCandle(raw: Record<string, unknown>): Candle {
   };
 }
 
+/** Number from a JSON value that may be a number or a numeric string (possibly with a unit suffix). */
+function toNumber(v: unknown): number {
+  return typeof v === "number" ? v : parseFloat(String(v ?? ""));
+}
+
+/**
+ * "NBIS [iso]" -> "NBIS". vulcan's position list marks isolated-margin rows
+ * with a " [iso]" suffix on the symbol (stated in vulcan's own built-in
+ * tool docs), while every order/close command and this bot's config use
+ * the bare ticker. Comparing the raw symbol made every isolated position
+ * look closed one cycle after it opened, so the bot forgot it and bought
+ * again -- three stacked NBIS buys on its first live trade.
+ */
+export function normalizeSymbol(raw: unknown): string {
+  return String(raw ?? "")
+    .replace(/\s*\[[^\]]*\]\s*$/, "")
+    .trim()
+    .toUpperCase();
+}
+
 function toPositionSide(raw: Record<string, unknown>): Side {
-  const sideField = raw.side as string | undefined;
+  // vulcan spells sides "Long"/"Short" -- compare case-insensitively.
+  const sideField = String(raw.side ?? "").toLowerCase();
   if (sideField === "long" || sideField === "buy" || sideField === "bid") return "bid";
   if (sideField === "short" || sideField === "sell" || sideField === "ask") return "ask";
   // Fall back to sign of a signed size field if `side` itself isn't present.
-  const size = Number(firstDefined(raw.size, raw.size_tokens, raw.base_size) ?? 0);
+  const size = toNumber(firstDefined(raw.size, raw.size_tokens, raw.base_size) ?? 0);
   return size >= 0 ? "bid" : "ask";
 }
 
@@ -140,11 +161,29 @@ function toPositionSide(raw: Record<string, unknown>): Side {
  * of assuming a field that isn't there.
  */
 function toPositionSizeUsd(raw: Record<string, unknown>): number {
-  const direct = firstDefined(raw.notional, raw.notional_usd, raw.notional_usdc, raw.size_usd);
-  if (direct !== undefined) return Math.abs(Number(direct));
-  const sizeTokens = Number(firstDefined(raw.size_tokens, raw.size, raw.base_size) ?? 0);
-  const price = Number(firstDefined(raw.entry_price, raw.mark_price) ?? 0);
+  const direct = firstDefined(raw.notional, raw.notional_usd, raw.notional_usdc, raw.size_usd, raw.position_value);
+  if (direct !== undefined) return Math.abs(toNumber(direct));
+  const sizeTokens = toNumber(firstDefined(raw.size_tokens, raw.size, raw.base_size) ?? 0);
+  const price = toNumber(firstDefined(raw.entry_price, raw.entry, raw.mark_price, raw.mark) ?? 0);
   return Math.abs(sizeTokens * price);
+}
+
+/**
+ * Parses `vulcan position list` / `vulcan paper positions` output. Throws on
+ * anything it doesn't recognize instead of returning [] -- an empty list
+ * reads as "nothing is open", which makes the bot forget real positions and
+ * buy again. A thrown error just fails the cycle, which is the safe outcome.
+ */
+export function parsePositionList(data: unknown): Array<{ market: string; side: Side; sizeUsd: number }> {
+  const raw = Array.isArray(data) ? data : (data as Record<string, unknown> | null)?.positions;
+  if (!Array.isArray(raw)) {
+    throw new Error(`Unexpected position list shape: ${JSON.stringify(data).slice(0, 500)}`);
+  }
+  return (raw as Record<string, unknown>[]).map((p) => {
+    const market = normalizeSymbol(firstDefined(p.symbol, p.market));
+    if (!market) throw new Error(`Position row has no symbol: ${JSON.stringify(p).slice(0, 300)}`);
+    return { market, side: toPositionSide(p), sizeUsd: toPositionSizeUsd(p) };
+  });
 }
 
 export class VulcanClient {
@@ -387,11 +426,6 @@ export class VulcanClient {
     const data = this.isLive
       ? await runVulcan<unknown>(["position", "list", ...this.walletArgs()])
       : await runVulcan<unknown>(["paper", "positions"]);
-    const raw = Array.isArray(data) ? data : ((data as Record<string, unknown>)?.positions as unknown[]) ?? [];
-    return (raw as Record<string, unknown>[]).map((p) => ({
-      market: String(firstDefined(p.symbol, p.market)),
-      side: toPositionSide(p),
-      sizeUsd: toPositionSizeUsd(p),
-    }));
+    return parsePositionList(data);
   }
 }
