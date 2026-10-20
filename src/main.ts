@@ -186,7 +186,9 @@ async function runCycleInner(vulcan: VulcanClient) {
         untrackedWarned.add(market);
         logger.warn("Open position this bot isn't tracking -- not adding to it, and not managing its take-profit", { market });
         void notifyDiscord(
-          `⚠️ **${market}: open position the bot isn't tracking** -- it won't add to it or manage its take-profit. Any stop-loss already on Phoenix stays active. Manage or close it on phoenix.trade.`
+          config.mode === "paper"
+            ? `ℹ️ **[PAPER] ${market}: simulated position from an earlier run** -- not tracked, so the bot won't add to it. No real funds involved.`
+            : `⚠️ **${market}: open position the bot isn't tracking** -- it won't add to it or manage its take-profit. Any stop-loss already on Phoenix stays active. Manage or close it on phoenix.trade.`
         );
       }
       continue;
