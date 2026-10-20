@@ -7,7 +7,7 @@
 // Then copy the printed JSON into the chart-check dashboard.
 import { VulcanClient } from "./execution/vulcanClient.js";
 import { computeRSI } from "./indicators/rsi.js";
-import { findDivergence, findRecentSwingRange } from "./indicators/divergence.js";
+import { findDivergence, findFibSwing } from "./indicators/divergence.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { evaluateEntry } from "./strategy.js";
 import { config } from "./config.js";
@@ -23,12 +23,14 @@ async function main() {
   const divergence = findDivergence(candles);
   const decision = evaluateEntry(market, candles, currentPrice);
 
-  const fibAnchors = findRecentSwingRange(candles, config.strategy.fibLookbackCandles);
+  let fibAnchors: { zeroIndex: number; oneIndex: number } | null = null;
   let fibLevels: FibLevels | null = null;
-  if (fibAnchors && divergence?.type === "bullish") {
-    fibLevels = computeFibLevels(candles[fibAnchors.lowIndex].low, candles[fibAnchors.highIndex].high);
-  } else if (fibAnchors && divergence?.type === "bearish") {
-    fibLevels = computeFibLevels(candles[fibAnchors.highIndex].high, candles[fibAnchors.lowIndex].low);
+  if (divergence?.type === "bullish") {
+    fibAnchors = findFibSwing(candles, config.strategy.fibLookbackCandles, "bullish");
+    if (fibAnchors) fibLevels = computeFibLevels(candles[fibAnchors.zeroIndex].low, candles[fibAnchors.oneIndex].high);
+  } else if (divergence?.type === "bearish") {
+    fibAnchors = findFibSwing(candles, config.strategy.fibLookbackCandles, "bearish");
+    if (fibAnchors) fibLevels = computeFibLevels(candles[fibAnchors.zeroIndex].high, candles[fibAnchors.oneIndex].low);
   }
 
   const snapshot = {

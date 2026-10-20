@@ -101,32 +101,54 @@ function findPivots(
 }
 
 /**
- * The swing range the Fib take-profit levels are drawn on: the lowest low
- * and the highest high among the most recent `lookback` candles.
+ * The two Fib anchors for the take-profit levels, per the owner's rule
+ * (set 2026-10-20, from a sketch and his own MORPHO chart):
  *
- * Owner's rule (set 2026-10-20 against a live MORPHO chart): "the lowest
- * low within 14-21 candles" for the 0, with the 1 at the high of that same
- * recent swing. Bullish: 0 = low, 1 = high, so the 1.382/2.272 extensions
- * project ABOVE the recent high. Bearish: 0 = high, 1 = low, extensions
- * below the recent low.
+ *   Bullish: the 0 is the lowest low within the last `lookback` candles
+ *   ("within 14-21 candles"). From that low, look BACKWARDS in time to the
+ *   most recent swing high -- the peak the final drop into the low started
+ *   from, which in a downtrend is also the lowest of the highs. That's the
+ *   1. Targets are the 1.382 / 2.272 extensions above the 1.
  *
- * Replaces "0 at the lowest low, 1 at the most recent higher low", which
- * only worked for the old retracement entry. With immediate entry, that
- * "higher low" was usually a tiny wiggle right after the low: on MORPHO it
- * was $0.0013 above the 0, putting both targets below the $2.4349 entry.
+ *   Bearish: mirrored -- 0 at the highest high in the window, 1 at the most
+ *   recent swing low before it, extensions below the 1.
+ *
+ * A swing high/low is a candle whose high/low is the extreme within
+ * `pivotStrength` candles on each side -- the same definition (+-5) the
+ * divergence detector uses for its pivots -- with the right side cut off
+ * at the 0, since only price action BEFORE the 0 counts. Small bumps inside
+ * the final leg down don't qualify, so the 1 lands on the real peak.
+ *
+ * Replaces "0 = lowest low, 1 = most recent higher low", built for the old
+ * retracement entry: with immediate entry that "higher low" was a tiny
+ * wiggle just after the low (MORPHO: $0.0013 range, both targets below the
+ * $2.4349 entry).
  */
-export function findRecentSwingRange(
+export function findFibSwing(
   candles: Candle[],
-  lookback: number
-): { lowIndex: number; highIndex: number } | null {
+  lookback: number,
+  direction: "bullish" | "bearish",
+  pivotStrength = 5
+): { zeroIndex: number; oneIndex: number } | null {
   if (candles.length === 0) return null;
+  const bullish = direction === "bullish";
   const start = Math.max(0, candles.length - Math.max(2, Math.floor(lookback)));
-  let lowIndex = start;
-  let highIndex = start;
+
+  let zeroIndex = start;
   for (let i = start; i < candles.length; i++) {
-    if (candles[i].low < candles[lowIndex].low) lowIndex = i;
-    if (candles[i].high > candles[highIndex].high) highIndex = i;
+    if (bullish ? candles[i].low < candles[zeroIndex].low : candles[i].high > candles[zeroIndex].high) zeroIndex = i;
   }
-  if (!(candles[highIndex].high > candles[lowIndex].low)) return null; // flat window, no range to project
-  return { lowIndex, highIndex };
+
+  for (let i = zeroIndex - 1; i >= 0; i--) {
+    const from = Math.max(0, i - pivotStrength);
+    const to = Math.min(zeroIndex, i + pivotStrength); // nothing after the 0 counts
+    let isSwing = true;
+    for (let j = from; j <= to && isSwing; j++) {
+      if (j === i) continue;
+      isSwing = bullish ? candles[j].high <= candles[i].high : candles[j].low >= candles[i].low;
+    }
+    const beyondZero = bullish ? candles[i].high > candles[zeroIndex].low : candles[i].low < candles[zeroIndex].high;
+    if (isSwing && beyondZero) return { zeroIndex, oneIndex: i };
+  }
+  return null;
 }

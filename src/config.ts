@@ -66,10 +66,9 @@ export const config = {
     // held instead of traded. Classic thresholds: 30 / 70.
     rsiOversoldThreshold: numEnv("RSI_OVERSOLD_THRESHOLD", 30),
     rsiOverboughtThreshold: numEnv("RSI_OVERBOUGHT_THRESHOLD", 70),
-    // How many of the most recent candles the Fib take-profit range is
-    // drawn over when a signal fires: 0 at the lowest low, 1 at the highest
-    // high in this window (mirrored for shorts). The owner's rule is
-    // "the lowest low within 14-21 candles".
+    // Take-profit Fib: the 0 is the lowest low within this many recent
+    // candles (owner's rule: "within 14-21 candles"); the 1 is the most
+    // recent swing high before that low (mirrored for shorts).
     fibLookbackCandles: numEnv("FIB_LOOKBACK_CANDLES", 21),
   },
 
