@@ -101,63 +101,32 @@ function findPivots(
 }
 
 /**
- * Returns the lowest-low and the most recent swing-low pivot after it --
- * the "0" and "1" anchors for a bullish Fib retracement, per the rule:
- * "place the 0 at the lowest-low, drag the 1 up to the most recent
- * higher-low."
+ * The swing range the Fib take-profit levels are drawn on: the lowest low
+ * and the highest high among the most recent `lookback` candles.
+ *
+ * Owner's rule (set 2026-10-20 against a live MORPHO chart): "the lowest
+ * low within 14-21 candles" for the 0, with the 1 at the high of that same
+ * recent swing. Bullish: 0 = low, 1 = high, so the 1.382/2.272 extensions
+ * project ABOVE the recent high. Bearish: 0 = high, 1 = low, extensions
+ * below the recent low.
+ *
+ * Replaces "0 at the lowest low, 1 at the most recent higher low", which
+ * only worked for the old retracement entry. With immediate entry, that
+ * "higher low" was usually a tiny wiggle right after the low: on MORPHO it
+ * was $0.0013 above the 0, putting both targets below the $2.4349 entry.
  */
-export function findBullishFibAnchors(
+export function findRecentSwingRange(
   candles: Candle[],
-  pivotWindow = 3
-): { zeroIndex: number; oneIndex: number } | null {
-  let lowestIdx = 0;
-  for (let i = 1; i < candles.length; i++) {
-    if (candles[i].low < candles[lowestIdx].low) lowestIdx = i;
+  lookback: number
+): { lowIndex: number; highIndex: number } | null {
+  if (candles.length === 0) return null;
+  const start = Math.max(0, candles.length - Math.max(2, Math.floor(lookback)));
+  let lowIndex = start;
+  let highIndex = start;
+  for (let i = start; i < candles.length; i++) {
+    if (candles[i].low < candles[lowIndex].low) lowIndex = i;
+    if (candles[i].high > candles[highIndex].high) highIndex = i;
   }
-
-  // Walk forward from the absolute low looking for the most recent local
-  // minimum (a candle whose low is <= every low in a small window around it)
-  // that sits above the absolute low -- that's the "higher low" pivot.
-  let oneIndex = -1;
-  for (let i = candles.length - 1 - pivotWindow; i > lowestIdx + pivotWindow; i--) {
-    const windowSlice = candles.slice(
-      Math.max(lowestIdx, i - pivotWindow),
-      Math.min(candles.length, i + pivotWindow + 1)
-    );
-    const isPivotLow = windowSlice.every((c) => c.low >= candles[i].low);
-    if (isPivotLow && candles[i].low > candles[lowestIdx].low) {
-      oneIndex = i;
-      break;
-    }
-  }
-
-  if (oneIndex === -1) return null;
-  return { zeroIndex: lowestIdx, oneIndex };
-}
-
-/** Mirror of the above for bearish setups: highest-high, then the most recent lower-high pivot. */
-export function findBearishFibAnchors(
-  candles: Candle[],
-  pivotWindow = 3
-): { zeroIndex: number; oneIndex: number } | null {
-  let highestIdx = 0;
-  for (let i = 1; i < candles.length; i++) {
-    if (candles[i].high > candles[highestIdx].high) highestIdx = i;
-  }
-
-  let oneIndex = -1;
-  for (let i = candles.length - 1 - pivotWindow; i > highestIdx + pivotWindow; i--) {
-    const windowSlice = candles.slice(
-      Math.max(highestIdx, i - pivotWindow),
-      Math.min(candles.length, i + pivotWindow + 1)
-    );
-    const isPivotHigh = windowSlice.every((c) => c.high <= candles[i].high);
-    if (isPivotHigh && candles[i].high < candles[highestIdx].high) {
-      oneIndex = i;
-      break;
-    }
-  }
-
-  if (oneIndex === -1) return null;
-  return { zeroIndex: highestIdx, oneIndex };
+  if (!(candles[highIndex].high > candles[lowIndex].low)) return null; // flat window, no range to project
+  return { lowIndex, highIndex };
 }

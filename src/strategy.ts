@@ -1,5 +1,5 @@
 import type { Candle, OpenPosition, TradeDecision } from "./types.js";
-import { findDivergence, findBullishFibAnchors, findBearishFibAnchors } from "./indicators/divergence.js";
+import { findDivergence, findRecentSwingRange } from "./indicators/divergence.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
 import { config } from "./config.js";
@@ -21,8 +21,11 @@ import { config } from "./config.js";
  * range is weaker and gets held instead.
  */
 /**
- * The Fib anchors (0 = lowest low, 1 = most recent higher low; mirrored for
- * shorts) were designed for the original strategy, which only entered
+ * Backstop. The Fib range is now the recent swing (0 = lowest low, 1 =
+ * highest high over FIB_LOOKBACK_CANDLES), so extensions sit beyond the
+ * recent high and normally beyond entry. This guard exists because the
+ * previous anchors (0 = lowest low, 1 = most recent higher low; mirrored
+ * for shorts) were designed for the original strategy, which only entered
  * after price retraced into the zone between those two pivots -- so the
  * 1.382/2.272 extension targets were always beyond entry. Entering the
  * moment divergence appears breaks that: price can already be past both
@@ -62,10 +65,11 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
   }
 
   if (divergence.type === "bullish") {
-    const anchors = findBullishFibAnchors(candles);
-    if (!anchors) return { market, action: "hold", reason: "Bullish divergence but no Fib anchors found" };
+    const swing = findRecentSwingRange(candles, config.strategy.fibLookbackCandles);
+    if (!swing) return { market, action: "hold", reason: "Bullish divergence but no price range to draw the Fib on" };
 
-    const fib = computeFibLevels(candles[anchors.zeroIndex].low, candles[anchors.oneIndex].low);
+    // 0 at the recent lowest low, 1 at the recent highest high.
+    const fib = computeFibLevels(candles[swing.lowIndex].low, candles[swing.highIndex].high);
     const badTargets = targetsNotBeyondEntry("long", currentPrice, fib.neg382, fib.neg1272);
     if (badTargets) return { market, action: "hold", reason: `Bullish divergence, but ${badTargets}` };
     const stopLossPrice = computeStopLossPrice(currentPrice, "long");
@@ -83,10 +87,11 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
   }
 
   // bearish
-  const anchors = findBearishFibAnchors(candles);
-  if (!anchors) return { market, action: "hold", reason: "Bearish divergence but no Fib anchors found" };
+  const swing = findRecentSwingRange(candles, config.strategy.fibLookbackCandles);
+  if (!swing) return { market, action: "hold", reason: "Bearish divergence but no price range to draw the Fib on" };
 
-  const fib = computeFibLevels(candles[anchors.zeroIndex].high, candles[anchors.oneIndex].high);
+  // Mirrored: 0 at the recent highest high, 1 at the recent lowest low.
+  const fib = computeFibLevels(candles[swing.highIndex].high, candles[swing.lowIndex].low);
   const badTargets = targetsNotBeyondEntry("short", currentPrice, fib.neg382, fib.neg1272);
   if (badTargets) return { market, action: "hold", reason: `Bearish divergence, but ${badTargets}` };
   const stopLossPrice = computeStopLossPrice(currentPrice, "short");

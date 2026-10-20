@@ -5,8 +5,9 @@ import type { FibLevels } from "../types.js";
  * rules: "0" at the swing low (bullish) or swing high (bearish), "1" at
  * the opposing recent pivot.
  *
- * For a bullish setup: zeroPrice = lowest low, onePrice = most recent higher low.
- * For a bearish setup: zeroPrice = highest high, onePrice = most recent lower high.
+ * For a bullish setup: zeroPrice = recent lowest low, onePrice = recent highest high.
+ * For a bearish setup: zeroPrice = recent highest high, onePrice = recent lowest low.
+ * (See findRecentSwingRange in divergence.ts for the window.)
  */
 export function computeFibLevels(zeroPrice: number, onePrice: number): FibLevels {
   const range = onePrice - zeroPrice;

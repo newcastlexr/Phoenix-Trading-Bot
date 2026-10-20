@@ -1,7 +1,7 @@
 // Quick sanity check of the pure-math modules (no network, no wallet).
 // Run with: npx tsx src/smoketest.ts
 import { computeRSI } from "./indicators/rsi.js";
-import { findDivergence, findBullishFibAnchors } from "./indicators/divergence.js";
+import { findDivergence, findRecentSwingRange } from "./indicators/divergence.js";
 import { computeFibLevels, inBullishBuyZone } from "./indicators/fibonacci.js";
 import type { Candle } from "./types.js";
 import { sizePosition } from "./risk/riskManager.js";
@@ -28,11 +28,11 @@ console.log("RSI tail:", rsi.slice(-10).map((v) => (Number.isNaN(v) ? "NaN" : v.
 const divergence = findDivergence(candles);
 console.log("Divergence:", divergence);
 
-const anchors = findBullishFibAnchors(candles);
-console.log("Bullish Fib anchors:", anchors);
+const swing = findRecentSwingRange(candles, 21);
+console.log("Recent swing range (21 candles):", swing);
 
-if (anchors) {
-  const fib = computeFibLevels(candles[anchors.zeroIndex].low, candles[anchors.oneIndex].low);
+if (swing) {
+  const fib = computeFibLevels(candles[swing.lowIndex].low, candles[swing.highIndex].high);
   console.log("Fib levels:", fib);
   const lastPrice = candles[candles.length - 1].close;
   console.log("Last price", lastPrice, "in buy zone?", inBullishBuyZone(lastPrice, fib));
