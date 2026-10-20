@@ -1,6 +1,7 @@
 import { config } from "./config.js";
 import { logger, logDecision } from "./logger.js";
-import { VulcanClient } from "./execution/vulcanClient.js";
+import { VulcanClient, type LivePosition } from "./execution/vulcanClient.js";
+import { planTakeProfits } from "./takeProfitPlan.js";
 import { CircuitBreaker } from "./risk/circuitBreaker.js";
 import { sizePosition } from "./risk/riskManager.js";
 import { evaluateEntry, reevaluatePosition, targetsNotBeyondEntry } from "./strategy.js";
@@ -19,6 +20,8 @@ const circuitBreaker = new CircuitBreaker();
 // Markets already announced as having an untracked open position, so the
 // Discord warning fires once per position rather than every cycle.
 const untrackedWarned = new Set<string>();
+// Consecutive failures placing take-profit orders on Phoenix, per market.
+const tpFailures = new Map<string, number>();
 
 async function main() {
   const vulcan = new VulcanClient();
@@ -97,7 +100,32 @@ async function runCycleInner(vulcan: VulcanClient) {
   for (const pos of [...openPositions]) {
     const currentPrice = await vulcan.getCurrentPrice(pos.market);
 
-    if (config.mode === "paper") {
+    if (config.mode === "live") {
+      // Live: both take-profit stages are real orders on Phoenix (placed at
+      // entry, or here for positions that predate this / whose placement
+      // failed). Phoenix runs the exits; reconcilePositions() notices fills.
+      if (!pos.nativeTakeProfit) {
+        const live = livePositions.find((p) => p.market === pos.market && p.side === pos.side);
+        const outcome = await placeNativeTakeProfits(vulcan, pos, currentPrice, live);
+        if (outcome === "closed") continue;
+        if (outcome === "failed" && pos.partialTakeProfitPrice !== undefined) {
+          // Fallback while the orders can't be placed: close the WHOLE
+          // position at the first target with `position close` (verified on
+          // an isolated position). Never a partial reduce-only market sell --
+          // that opened a short instead of reducing the long.
+          const hitFirst =
+            pos.side === "bid" ? currentPrice >= pos.partialTakeProfitPrice : currentPrice <= pos.partialTakeProfitPrice;
+          if (hitFirst) {
+            await flattenPosition(
+              vulcan,
+              pos,
+              `first take-profit hit at ${currentPrice} -- closing in full because the take-profit orders couldn't be placed on Phoenix`
+            );
+            continue;
+          }
+        }
+      }
+    } else {
       const hitStop = pos.side === "bid" ? currentPrice <= pos.stopLossPrice : currentPrice >= pos.stopLossPrice;
       if (hitStop) {
         await flattenPosition(vulcan, pos, `paper stop-loss hit at ${currentPrice}`);
@@ -105,6 +133,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       }
     }
 
+    // Paper only from here down to the thesis check -- live take-profits are Phoenix orders.
     // Stage 1: at the near Fib extension target ("pink"), recover the real
     // collateral committed plus a chosen share of the profit earned so far
     // -- not an arbitrary fraction of the position. Profit here is the
@@ -113,7 +142,7 @@ async function runCycleInner(vulcan: VulcanClient) {
     // exposed to -- not just a return on the collateral itself. Whatever's
     // left (the remaining share of profit, still in tokens) rides to the
     // farther target.
-    if (!pos.partialTaken && pos.partialTakeProfitPrice !== undefined) {
+    if (config.mode === "paper" && !pos.partialTaken && pos.partialTakeProfitPrice !== undefined) {
       const hitPartial =
         pos.side === "bid" ? currentPrice >= pos.partialTakeProfitPrice : currentPrice <= pos.partialTakeProfitPrice;
       if (hitPartial) {
@@ -152,7 +181,7 @@ async function runCycleInner(vulcan: VulcanClient) {
 
     // Stage 2: once the risk-free runner is left, close it out at the
     // farther Fib extension target ("orange").
-    if (pos.partialTaken && pos.finalTakeProfitPrice !== undefined) {
+    if (config.mode === "paper" && pos.partialTaken && pos.finalTakeProfitPrice !== undefined) {
       const hitFinal =
         pos.side === "bid" ? currentPrice >= pos.finalTakeProfitPrice : currentPrice <= pos.finalTakeProfitPrice;
       if (hitFinal) {
@@ -257,6 +286,26 @@ async function runCycleInner(vulcan: VulcanClient) {
     };
     openPositions.push(position);
 
+    // Live: put both take-profit stages on Phoenix right away, sized from
+    // the real filled size. If this fails (e.g. the position list hasn't
+    // caught up yet), the existing-positions loop retries next cycle.
+    if (config.mode === "live") {
+      try {
+        const fresh = await vulcan.listOpenPositions();
+        await placeNativeTakeProfits(
+          vulcan,
+          position,
+          currentPrice,
+          fresh.find((p) => p.market === market && p.side === side)
+        );
+      } catch (err) {
+        logger.warn("Couldn't place take-profit orders right after entry -- will retry next cycle", {
+          market,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
     logDecision({
       market,
       action: decision.action,
@@ -304,12 +353,15 @@ async function reconcilePositions(vulcan: VulcanClient) {
       // not this bot). No other code path announces that, so it needs its
       // own notification here or a live stop-loss fill would pass silently.
       void notifyDiscord(
-        `⚠️ **${pos.market} ${pos.side === "bid" ? "long" : "short"} closed on its own** -- no longer open per vulcan, most likely the on-chain stop-loss firing. Worth checking \`vulcan margin status\`/fills to see where it landed.`
+        pos.nativeTakeProfit
+          ? `🏁 **${pos.market} ${pos.side === "bid" ? "long" : "short"} closed on Phoenix** -- its final take-profit or its stop-loss filled. Check phoenix.trade for the fill price.`
+          : `⚠️ **${pos.market} ${pos.side === "bid" ? "long" : "short"} closed on its own** -- no longer open per vulcan, most likely the on-chain stop-loss firing. Worth checking phoenix.trade to see where it landed.`
       );
       removePosition(pos);
       continue;
     }
-    const reportedSize = match.sizeUsd / pos.entryPrice;
+    // Prefer the token size vulcan reports; fall back to notional / entry.
+    const reportedSize = Number.isFinite(match.sizeTokens) && match.sizeTokens > 0 ? match.sizeTokens : match.sizeUsd / pos.entryPrice;
     // Only sync from a usable reading -- a 0/NaN size from an unexpected
     // field name must never overwrite a real position's size.
     if (Number.isFinite(reportedSize) && reportedSize > 0 && Math.abs(reportedSize - pos.size) / pos.size > 0.01) {
@@ -318,6 +370,14 @@ async function reconcilePositions(vulcan: VulcanClient) {
         previousSize: pos.size,
         reportedSize,
       });
+      // A shrink on a position whose take-profits live on Phoenix means the
+      // first take-profit order filled -- nothing else announces that.
+      if (pos.nativeTakeProfit && !pos.partialTaken && reportedSize < pos.size) {
+        pos.partialTaken = true;
+        void notifyDiscord(
+          `🟡 **${pos.market} first take-profit filled on Phoenix** -- ${+(pos.size - reportedSize).toPrecision(6)} sold, ${+reportedSize.toPrecision(6)} left riding to the second target.`
+        );
+      }
       pos.size = reportedSize;
     }
   }
@@ -363,6 +423,65 @@ async function flattenPosition(vulcan: VulcanClient, pos: OpenPosition, reason: 
     `🔴 **Closed ${pos.market} ${pos.side === "bid" ? "long" : "short"}** @ $${currentPrice} -- ${pnlUsd >= 0 ? "profit" : "loss"} ~$${Math.abs(pnlUsd).toFixed(2)} on this leg. ${reason}`
   );
   removePosition(pos);
+}
+
+/**
+ * Live only. Places a position's take-profit stages as real Phoenix orders
+ * (see planTakeProfits for the sizing), or closes it now if both targets
+ * are already behind the price. "failed" leaves it to the caller's
+ * fallback; the attempt repeats each cycle until it succeeds.
+ */
+async function placeNativeTakeProfits(
+  vulcan: VulcanClient,
+  pos: OpenPosition,
+  currentPrice: number,
+  live: LivePosition | undefined
+): Promise<"placed" | "closed" | "failed"> {
+  if (pos.partialTakeProfitPrice === undefined || pos.finalTakeProfitPrice === undefined) return "failed";
+  try {
+    if (!live) throw new Error("position not in Phoenix's position list yet");
+    const plan = planTakeProfits({
+      side: pos.side,
+      entryPrice: pos.entryPrice,
+      collateralUsd: pos.collateralUsd,
+      profitSharePct: config.risk.profitShareAtPartialPct,
+      partialPrice: pos.partialTakeProfitPrice,
+      finalPrice: pos.finalTakeProfitPrice,
+      partialTaken: pos.partialTaken,
+      sizeTokens: live.sizeTokens,
+      sizeDecimals: live.sizeDecimals,
+      currentPrice,
+    });
+    if (plan.kind === "none") throw new Error(plan.note);
+    if (plan.kind === "close_now") {
+      await flattenPosition(vulcan, pos, `${plan.note} -- taking profit now`);
+      return "closed";
+    }
+    await vulcan.setTakeProfitLevels(pos.market, plan.levels);
+    pos.nativeTakeProfit = true;
+    pos.size = live.sizeTokens; // the real filled size, so later fill detection compares like with like
+    tpFailures.delete(pos.market);
+    const fmt = (n: number) => `$${+n.toPrecision(6)}`;
+    void notifyDiscord(
+      `🎯 **${pos.market} take-profit orders placed on Phoenix**: ${plan.levels
+        .map((l) => `${l.tokens ?? "all"} @ ${fmt(l.price)}`)
+        .join(", then ")}${plan.note ? ` (${plan.note})` : ""}. Stop-loss unchanged.`
+    );
+    return "placed";
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const failures = (tpFailures.get(pos.market) ?? 0) + 1;
+    tpFailures.set(pos.market, failures);
+    logger.error("Couldn't place take-profit orders on Phoenix", { market: pos.market, failures, error: message });
+    // Second failure in a row: a one-off right after entry is usually just
+    // the position list catching up, not worth a Discord alert.
+    if (failures === 2) {
+      void notifyDiscord(
+        `⚠️ **${pos.market}: couldn't place take-profit orders on Phoenix** -- the stop-loss is still active, and the bot will close the whole position itself at the first target instead. ${message}`
+      );
+    }
+    return "failed";
+  }
 }
 
 /**

@@ -174,7 +174,17 @@ function toPositionSizeUsd(raw: Record<string, unknown>): number {
  * reads as "nothing is open", which makes the bot forget real positions and
  * buy again. A thrown error just fails the cycle, which is the safe outcome.
  */
-export function parsePositionList(data: unknown): Array<{ market: string; side: Side; sizeUsd: number }> {
+export interface LivePosition {
+  market: string;
+  side: Side;
+  sizeUsd: number;
+  /** Open size in base-asset tokens (absolute), NaN if the row had no size field. */
+  sizeTokens: number;
+  /** Decimal places vulcan prints the size with ("0.200" -> 3) -- the market's lot precision. */
+  sizeDecimals: number;
+}
+
+export function parsePositionList(data: unknown): LivePosition[] {
   const raw = Array.isArray(data) ? data : (data as Record<string, unknown> | null)?.positions;
   if (!Array.isArray(raw)) {
     throw new Error(`Unexpected position list shape: ${JSON.stringify(data).slice(0, 500)}`);
@@ -182,7 +192,16 @@ export function parsePositionList(data: unknown): Array<{ market: string; side: 
   return (raw as Record<string, unknown>[]).map((p) => {
     const market = normalizeSymbol(firstDefined(p.symbol, p.market));
     if (!market) throw new Error(`Position row has no symbol: ${JSON.stringify(p).slice(0, 300)}`);
-    return { market, side: toPositionSide(p), sizeUsd: toPositionSizeUsd(p) };
+    const rawSize = firstDefined(p.size, p.size_tokens, p.base_size);
+    const sizeStr = String(rawSize ?? "");
+    const dot = sizeStr.indexOf(".");
+    return {
+      market,
+      side: toPositionSide(p),
+      sizeUsd: toPositionSizeUsd(p),
+      sizeTokens: Math.abs(toNumber(rawSize)),
+      sizeDecimals: dot >= 0 ? sizeStr.length - dot - 1 : 0,
+    };
   });
 }
 
@@ -383,29 +402,24 @@ export class VulcanClient {
   async reducePosition(market: string, side: Side, reduceSizeUsd: number): Promise<void> {
     const direction = side === "bid" ? "sell" : "buy"; // opposite side reduces the position
     if (this.isLive) {
-      const result = await runVulcan([
-        "trade",
-        `market-${direction}`,
-        market,
-        "--notional-usdc",
-        String(reduceSizeUsd),
-        "--reduce-only",
-        "-y",
-        ...this.walletArgs(),
-      ]);
-      logger.info("Partially closed live position", { market, side, reduceSizeUsd, result });
-    } else {
-      const result = await runVulcan([
-        "paper",
-        direction,
-        market,
-        "--notional-usdc",
-        String(reduceSizeUsd),
-        "--type",
-        "market",
-      ]);
-      logger.info("Partially closed paper position", { market, side, reduceSizeUsd, result });
+      // Proven broken for isolated positions: this order went to the main
+      // (cross) account and OPENED A SHORT instead of reducing the isolated
+      // long (live NEAR, 2026-10-20). Live take-profits are Phoenix orders
+      // now (setTakeProfitLevels); refuse rather than repeat that.
+      throw new Error(
+        `reducePosition is disabled in live mode -- a reduce-only market ${direction} doesn't reach isolated positions; use setTakeProfitLevels or position close`
+      );
     }
+    const result = await runVulcan([
+      "paper",
+      direction,
+      market,
+      "--notional-usdc",
+      String(reduceSizeUsd),
+      "--type",
+      "market",
+    ]);
+    logger.info("Partially closed paper position", { market, side, reduceSizeUsd, result });
   }
 
   async cancelAllOrders(market: string): Promise<void> {
@@ -422,7 +436,31 @@ export class VulcanClient {
    * in-memory `openPositions` array, since a native on-chain TP/SL fill
    * (live) closes a position without this process's own state knowing.
    */
-  async listOpenPositions(): Promise<Array<{ market: string; side: Side; sizeUsd: number }>> {
+  /**
+   * Live only: places take-profit orders on Phoenix itself for an existing
+   * position via `vulcan trade set-tpsl --tp-level PRICE[:TOKENS]` -- one
+   * level per exit stage. Verified with a dry run against a real isolated
+   * TAO long: vulcan found the isolated position on its own and built one
+   * reduce order per level. Leaves the stop-loss attached at entry alone.
+   *
+   * This replaces the bot-managed partial exit, which sent a plain
+   * `--reduce-only` market sell with no --isolated: it went to the main
+   * (cross) account, found no position there, and opened a SHORT instead
+   * of reducing the isolated long (live NEAR, 2026-10-20).
+   */
+  async setTakeProfitLevels(market: string, levels: Array<{ price: number; tokens?: string }>): Promise<unknown> {
+    const args = ["trade", "set-tpsl", market];
+    for (const l of levels) {
+      const price = String(Number(l.price.toPrecision(8))); // strip float noise; vulcan snaps to tick
+      args.push("--tp-level", l.tokens === undefined ? price : `${price}:${l.tokens}`);
+    }
+    args.push("-y", ...this.walletArgs());
+    const result = await runVulcan(args);
+    logger.info("Placed take-profit orders on Phoenix", { market, levels, result });
+    return result;
+  }
+
+  async listOpenPositions(): Promise<LivePosition[]> {
     const data = this.isLive
       ? await runVulcan<unknown>(["position", "list", ...this.walletArgs()])
       : await runVulcan<unknown>(["paper", "positions"]);

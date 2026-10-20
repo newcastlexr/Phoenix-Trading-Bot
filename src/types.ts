@@ -58,6 +58,10 @@ export interface OpenPosition {
   partialTakeProfitPrice?: number;
   finalTakeProfitPrice?: number;
   partialTaken: boolean;
+  // Live mode: true once both take-profit stages sit on Phoenix as real
+  // orders (vulcan trade set-tpsl). Phoenix then runs the exits; the bot
+  // only watches for fills. Unset/false = not placed yet (or failed).
+  nativeTakeProfit?: boolean;
   openedAt: number;
 }
 
