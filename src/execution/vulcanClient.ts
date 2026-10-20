@@ -38,7 +38,26 @@ interface VulcanEnvelope<T> {
   error?: { category: string; code: string; message: string; retryable: boolean };
 }
 
-async function runVulcan<T = unknown>(args: string[]): Promise<T> {
+// The wallet keystore decrypt has intermittently failed with "Decryption
+// failed - invalid password or corrupted data" on Render -- confirmed
+// roughly once every 30-45 minutes, at unpredictable points, including
+// once on a live market-buy order that would otherwise have been silently
+// missed -- even though the correct wallet name and password were supplied
+// every time (confirmed by including the full failing command in the error
+// below). Since nothing is ever signed or submitted until decryption
+// succeeds, retrying the exact same command is safe: there's no risk of
+// double-submitting an order. A short in-process retry is cheap insurance
+// against losing a real trade signal to what looks like a transient
+// hiccup (disk I/O or a vulcan-side race) rather than an actual bad
+// password.
+const MAX_DECRYPTION_RETRIES = 3;
+const DECRYPTION_RETRY_DELAY_MS = 750;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runVulcan<T = unknown>(args: string[], attempt = 1): Promise<T> {
   const fullArgs = [...args, "-o", "json"];
   let stdout: string;
   try {
@@ -67,6 +86,18 @@ async function runVulcan<T = unknown>(args: string[]): Promise<T> {
 
   if (!envelope.ok) {
     const e = envelope.error ?? { category: "internal", code: "UNKNOWN", message: "Unknown error shape", retryable: false };
+
+    const isTransientDecryptionFailure = e.message?.toLowerCase().includes("decryption failed");
+    if (isTransientDecryptionFailure && attempt < MAX_DECRYPTION_RETRIES) {
+      logger.warn("Wallet decryption failed, retrying", {
+        attempt,
+        maxAttempts: MAX_DECRYPTION_RETRIES,
+        command: fullArgs.join(" "),
+      });
+      await sleep(DECRYPTION_RETRY_DELAY_MS * attempt);
+      return runVulcan<T>(args, attempt + 1);
+    }
+
     // Prefix with the exact command that failed -- without this, every
     // failure (wallet decryption, market-data lookup, order placement,
     // etc.) looks identical in the logs and there's no way to tell which
