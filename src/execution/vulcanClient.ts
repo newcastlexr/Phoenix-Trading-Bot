@@ -38,26 +38,7 @@ interface VulcanEnvelope<T> {
   error?: { category: string; code: string; message: string; retryable: boolean };
 }
 
-// The wallet keystore decrypt has intermittently failed with "Decryption
-// failed - invalid password or corrupted data" on Render -- confirmed
-// roughly once every 30-45 minutes, at unpredictable points, including
-// once on a live market-buy order that would otherwise have been silently
-// missed -- even though the correct wallet name and password were supplied
-// every time (confirmed by including the full failing command in the error
-// below). Since nothing is ever signed or submitted until decryption
-// succeeds, retrying the exact same command is safe: there's no risk of
-// double-submitting an order. A short in-process retry is cheap insurance
-// against losing a real trade signal to what looks like a transient
-// hiccup (disk I/O or a vulcan-side race) rather than an actual bad
-// password.
-const MAX_DECRYPTION_RETRIES = 3;
-const DECRYPTION_RETRY_DELAY_MS = 750;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function runVulcan<T = unknown>(args: string[], attempt = 1): Promise<T> {
+async function runVulcan<T = unknown>(args: string[]): Promise<T> {
   const fullArgs = [...args, "-o", "json"];
   let stdout: string;
   try {
@@ -87,22 +68,23 @@ async function runVulcan<T = unknown>(args: string[], attempt = 1): Promise<T> {
   if (!envelope.ok) {
     const e = envelope.error ?? { category: "internal", code: "UNKNOWN", message: "Unknown error shape", retryable: false };
 
-    const isTransientDecryptionFailure = e.message?.toLowerCase().includes("decryption failed");
-    if (isTransientDecryptionFailure && attempt < MAX_DECRYPTION_RETRIES) {
-      logger.warn("Wallet decryption failed, retrying", {
-        attempt,
-        maxAttempts: MAX_DECRYPTION_RETRIES,
-        command: fullArgs.join(" "),
-      });
-      await sleep(DECRYPTION_RETRY_DELAY_MS * attempt);
-      return runVulcan<T>(args, attempt + 1);
-    }
+    // DECRYPT_FAILED is deterministic, not a transient glitch: it means
+    // VULCAN_WALLET_PASSWORD doesn't exactly match the password the stored
+    // wallet was encrypted with. Read-only commands (margin status, position
+    // list, candles) never decrypt the wallet, so a wrong password stays
+    // invisible until the first trade -- which then fails every time.
+    // Found in practice: a password containing `$` was silently shortened
+    // on its way into the Render environment. Use letters and digits only.
+    const hint =
+      e.code === "DECRYPT_FAILED"
+        ? " -- VULCAN_WALLET_PASSWORD does not match this wallet's password (check for stray spaces, or `$`/`!` characters being altered)"
+        : "";
 
     // Prefix with the exact command that failed -- without this, every
     // failure (wallet decryption, market-data lookup, order placement,
     // etc.) looks identical in the logs and there's no way to tell which
     // step actually triggered it.
-    throw new VulcanError(e.category, e.code, `[vulcan ${fullArgs.join(" ")}] ${e.message}`, e.retryable);
+    throw new VulcanError(e.category, e.code, `[vulcan ${fullArgs.join(" ")}] ${e.message}${hint}`, e.retryable);
   }
   return envelope.data as T;
 }
@@ -194,6 +176,22 @@ export class VulcanClient {
         } else {
           throw err;
         }
+      }
+
+      // Prove the wallet actually unlocks before running a single cycle.
+      // Nothing else at startup or in a normal "hold" cycle decrypts the
+      // wallet, so without this a wrong password only shows up when a real
+      // trade signal fires and the order fails. `auth login` is harmless
+      // (signs a login challenge, places nothing) and needs the decrypted
+      // key. A wrong password is fatal; a network/API hiccup is not.
+      try {
+        await runVulcan(["auth", "login", ...this.walletArgs()]);
+        logger.info("Wallet unlock verified");
+      } catch (err) {
+        if (err instanceof VulcanError && err.code === "DECRYPT_FAILED") throw err;
+        logger.warn("Could not verify wallet unlock at startup (not a password error) -- continuing", {
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     } else {
       try {

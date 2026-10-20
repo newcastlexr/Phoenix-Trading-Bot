@@ -328,7 +328,11 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-main().catch((err) => {
-  logger.error("Fatal error, bot exiting", { error: err instanceof Error ? err.message : String(err) });
+main().catch(async (err) => {
+  const message = err instanceof Error ? err.message : String(err);
+  logger.error("Fatal error, bot exiting", { error: message });
+  // Awaited (notifyDiscord never throws) so the message actually goes out
+  // before process.exit kills the pending request.
+  await notifyDiscord(`🛑 **Bot stopped on a fatal error** -- it is not trading.\n${message}`);
   process.exit(1);
 });
