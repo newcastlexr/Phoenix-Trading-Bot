@@ -20,6 +20,34 @@ import { config } from "./config.js";
  * divergence where even the earlier pivot stayed in the middle of the RSI
  * range is weaker and gets held instead.
  */
+/**
+ * The Fib anchors (0 = lowest low, 1 = most recent higher low; mirrored for
+ * shorts) were designed for the original strategy, which only entered
+ * after price retraced into the zone between those two pivots -- so the
+ * 1.382/2.272 extension targets were always beyond entry. Entering the
+ * moment divergence appears breaks that: price can already be past both
+ * targets. First live case: MORPHO long at $2.4349 with "take-profit"
+ * targets of $2.4268 / $2.4280, so any price above $2.4268 -- including
+ * prices below entry -- would have been treated as a take-profit.
+ *
+ * Returns a reason string when the targets are unusable, null when fine.
+ */
+export function targetsNotBeyondEntry(
+  direction: "long" | "short",
+  entry: number,
+  partialTarget: number,
+  finalTarget: number
+): string | null {
+  const ok =
+    direction === "long"
+      ? partialTarget > entry && finalTarget > partialTarget
+      : partialTarget < entry && finalTarget < partialTarget;
+  if (ok) return null;
+  return `the Fib take-profit targets ($${+partialTarget.toPrecision(6)} / $${+finalTarget.toPrecision(6)}) aren't ${
+    direction === "long" ? "above" : "below"
+  } the current price ($${entry}) -- price has already moved past them, so there's no profit target to aim for`;
+}
+
 export function evaluateEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
   const divergence = findDivergence(candles, {
     oversoldThreshold: config.strategy.rsiOversoldThreshold,
@@ -38,6 +66,8 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
     if (!anchors) return { market, action: "hold", reason: "Bullish divergence but no Fib anchors found" };
 
     const fib = computeFibLevels(candles[anchors.zeroIndex].low, candles[anchors.oneIndex].low);
+    const badTargets = targetsNotBeyondEntry("long", currentPrice, fib.neg382, fib.neg1272);
+    if (badTargets) return { market, action: "hold", reason: `Bullish divergence, but ${badTargets}` };
     const stopLossPrice = computeStopLossPrice(currentPrice, "long");
     return {
       market,
@@ -57,6 +87,8 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
   if (!anchors) return { market, action: "hold", reason: "Bearish divergence but no Fib anchors found" };
 
   const fib = computeFibLevels(candles[anchors.zeroIndex].high, candles[anchors.oneIndex].high);
+  const badTargets = targetsNotBeyondEntry("short", currentPrice, fib.neg382, fib.neg1272);
+  if (badTargets) return { market, action: "hold", reason: `Bearish divergence, but ${badTargets}` };
   const stopLossPrice = computeStopLossPrice(currentPrice, "short");
   return {
     market,

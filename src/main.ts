@@ -325,7 +325,12 @@ async function reconcilePositions(vulcan: VulcanClient) {
 
 async function flattenPosition(vulcan: VulcanClient, pos: OpenPosition, reason: string) {
   logger.info("Flattening position", { market: pos.market, side: pos.side, reason });
-  await vulcan.cancelAllOrders(pos.market); // pull any resting stop/target first
+  // Close FIRST, cancel leftover orders AFTER. This used to cancel the
+  // on-chain stop-loss before closing -- so if the close then failed (and
+  // closing an isolated position hasn't been verified live yet), the
+  // position was left open with no stop at all. The stop is reduce-only,
+  // so leaving it in place during the close can't flip or add to anything.
+  //
   // Price the close in CURRENT market terms, not pos.entryPrice.
   // closePosition sends this as a USD notional, and vulcan converts that
   // back into tokens using ITS OWN current-price view at execution --
@@ -341,6 +346,16 @@ async function flattenPosition(vulcan: VulcanClient, pos: OpenPosition, reason: 
   const currentPrice = await vulcan.getCurrentPrice(pos.market);
   const sizeUsd = pos.size * currentPrice;
   await vulcan.closePosition(pos.market, pos.side, sizeUsd);
+  try {
+    await vulcan.cancelAllOrders(pos.market); // now-orphaned stop-loss
+  } catch (err) {
+    // The position is already closed; a leftover reduce-only stop can't
+    // open anything, so this is cleanup, not safety.
+    logger.warn("Closed position but couldn't cancel its leftover orders", {
+      market: pos.market,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
   const pnlUsd =
     pos.side === "bid" ? pos.size * (currentPrice - pos.entryPrice) : pos.size * (pos.entryPrice - currentPrice);
   void notifyDiscord(
