@@ -73,7 +73,7 @@ async function runCycleInner(vulcan: VulcanClient) {
   const livePositions = await reconcilePositions(vulcan);
 
   // --- 2. Equity + circuit breaker check ---
-  const equityUsd = await vulcan.getEquityUsd();
+  const equityUsd = await vulcan.getEquityUsd(livePositions); // main account + isolated positions
   circuitBreaker.recordEquity(equityUsd);
   const justTripped = circuitBreaker.check();
 

@@ -184,6 +184,25 @@ export interface LivePosition {
   sizeDecimals: number;
   /** Isolated positions: the collateral actually sitting in the position's subaccount, per Phoenix. */
   collateralUsd?: number;
+  /** True for isolated-margin rows ("SYMBOL [iso]" / subaccount_index > 0). */
+  isolated: boolean;
+  unrealizedPnlUsd: number;
+}
+
+/**
+ * Real account value = main (cross) account + every isolated position's
+ * own subaccount (its collateral + unrealized PnL). `margin status` only
+ * reports the main account, so each isolated trade's margin vanished from
+ * "equity": with three ~$6.50-margin trades open the bot saw ~$80 of a
+ * ~$100 account. That shrank every new trade's size, and opening a few
+ * trades could trip the drawdown circuit breaker with no actual loss.
+ * Cross positions' PnL is already inside the main account's value.
+ */
+export function totalAccountValueUsd(crossPortfolioValue: number, positions: LivePosition[]): number {
+  return positions.reduce(
+    (sum, p) => (p.isolated && p.collateralUsd !== undefined ? sum + p.collateralUsd + (Number.isFinite(p.unrealizedPnlUsd) ? p.unrealizedPnlUsd : 0) : sum),
+    crossPortfolioValue
+  );
 }
 
 export function parsePositionList(data: unknown): LivePosition[] {
@@ -201,7 +220,12 @@ export function parsePositionList(data: unknown): LivePosition[] {
     // bot asked for at entry (live TAO: bot recorded ~$3.10, Phoenix held
     // $6.94 at 3x), and it's what the first take-profit must recover.
     const collateral = toNumber(firstDefined(p.subaccount_collateral, p.initial_margin));
+    const rawSymbol = String(firstDefined(p.symbol, p.market) ?? "");
+    const subIdx = toNumber(p.subaccount_index);
+    const isolated = /\[iso\]/i.test(rawSymbol) || (Number.isFinite(subIdx) && subIdx > 0);
     return {
+      isolated,
+      unrealizedPnlUsd: toNumber(p.unrealized_pnl),
       market,
       side: toPositionSide(p),
       sizeUsd: toPositionSizeUsd(p),
@@ -272,7 +296,12 @@ export class VulcanClient {
     }
   }
 
-  async getEquityUsd(): Promise<number> {
+  /**
+   * Live: pass this cycle's position list so isolated positions' margin is
+   * counted (see totalAccountValueUsd). Without it, only the main account
+   * is counted.
+   */
+  async getEquityUsd(livePositions?: LivePosition[]): Promise<number> {
     if (this.isLive) {
       const data = await runVulcan<Record<string, unknown>>(["margin", "status", ...this.walletArgs()]);
       // Verified against real `vulcan margin status -o json` output on a
@@ -285,7 +314,7 @@ export class VulcanClient {
       // case a future vulcan version adds one of them back.
       const equity = firstDefined(data.portfolio_value, data.equity, data.account_equity, data.total_equity, data.effective_collateral);
       if (equity === undefined) throw new Error(`Unexpected margin status shape: ${JSON.stringify(data)}`);
-      return Number(equity);
+      return livePositions ? totalAccountValueUsd(Number(equity), livePositions) : Number(equity);
     } else {
       const data = await runVulcan<Record<string, unknown>>(["paper", "status"]);
       // Verified against real output: `paper init` nests equity under
