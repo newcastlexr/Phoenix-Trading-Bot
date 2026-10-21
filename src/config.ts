@@ -106,6 +106,11 @@ export const config = {
     // 1000 + 0.50*400 = $1,200 and lets the remaining $200 of profit ride
     // (in tokens, not locked-in cash) to the farther Fib extension target.
     profitShareAtPartialPct: numEnv("PROFIT_SHARE_AT_PARTIAL_PCT", 50),
+    // Skip a trade when the caps leave less than this much room (USD
+    // notional). Without it, the last markets checked in a busy cycle got
+    // whatever scraps were left under the total-exposure cap: live LIT
+    // $0.69 and MON $0.07 positions, all fees and no upside.
+    minTradeUsd: numEnv("MIN_TRADE_USD", 5),
   },
 
   sentiment: {

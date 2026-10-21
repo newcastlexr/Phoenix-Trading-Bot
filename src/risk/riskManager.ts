@@ -68,6 +68,12 @@ export function sizePosition(input: SizingInput): SizingResult {
       reason: "No room left for this market under the exposure/leverage caps",
     };
   }
+  if (sizeUsd < r.minTradeUsd) {
+    return {
+      allowed: false,
+      reason: `Only $${sizeUsd.toFixed(2)} of room left under the exposure/leverage caps -- below the $${r.minTradeUsd} minimum trade size`,
+    };
+  }
 
   const sizeBasedOnRisk = sizeUsd >= riskBasedSizeUsd - 1e-9; // essentially equal -- no cap bound it
   const sizeBaseAsset = sizeUsd / entryPrice;
