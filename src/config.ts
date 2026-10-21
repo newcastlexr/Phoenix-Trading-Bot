@@ -56,6 +56,9 @@ export const config = {
   // enumerated intervals: 1m, 5m, 15m, 1h, 4h, 1d.
   candleInterval: strEnv("CANDLE_INTERVAL", "15m"),
   candleLookback: numEnv("CANDLE_LOOKBACK", 200),
+  // Timezone for the candle times quoted in decision logs / Discord, so a
+  // signal can be found on your own chart.
+  displayTimezone: strEnv("DISPLAY_TIMEZONE", "America/New_York"),
 
   strategy: {
     // Extra confluence filter on the entry signal itself: a bullish

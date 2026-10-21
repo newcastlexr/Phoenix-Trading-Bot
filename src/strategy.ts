@@ -1,4 +1,4 @@
-import type { Candle, OpenPosition, TradeDecision } from "./types.js";
+import type { Candle, DivergenceSignal, OpenPosition, TradeDecision } from "./types.js";
 import { findDivergence, findFibSwing } from "./indicators/divergence.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
@@ -36,6 +36,32 @@ import { config } from "./config.js";
  *
  * Returns a reason string when the targets are unusable, null when fine.
  */
+/** Candle time (unix seconds, UTC) in the owner's timezone, e.g. "Oct 21, 2:00 PM EDT". */
+function candleTime(candles: Candle[], index: number): string {
+  const t = candles[index]?.time;
+  if (t === undefined) return "unknown time";
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: config.displayTimezone,
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(new Date(t * 1000));
+}
+
+const px = (n: number) => `$${+n.toPrecision(6)}`;
+
+/**
+ * Where the divergence is, in chart terms: both pivots with price, candle
+ * time and RSI. The old text gave only the second pivot's price, which
+ * the owner couldn't locate on his chart (SPCX, 2026-10-21).
+ */
+export function describeDivergence(candles: Candle[], d: DivergenceSignal): string {
+  const bull = d.type === "bullish";
+  return `${bull ? "Bullish" : "Bearish"} RSI divergence (${config.candleInterval} candles): ${bull ? "low" : "high"} ${px(d.prevPriceAtPivot)} at ${candleTime(candles, d.prevPivotIndex)} (RSI ${d.prevRsiAtPivot.toFixed(1)}, ${bull ? "oversold" : "overbought"}) -> ${bull ? "lower low" : "higher high"} ${px(d.priceAtPivot)} at ${candleTime(candles, d.pivotIndex)} (RSI ${d.rsiAtPivot.toFixed(1)}, ${bull ? "higher" : "lower"})`;
+}
+
 export function targetsNotBeyondEntry(
   direction: "long" | "short",
   entry: number,
@@ -77,7 +103,7 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
     return {
       market,
       action: "enter_long",
-      reason: `Bullish RSI divergence at pivot ${divergence.priceAtPivot} (RSI ${divergence.rsiAtPivot.toFixed(1)}, up from an oversold ${divergence.prevRsiAtPivot.toFixed(1)} at the prior low) -- entering immediately; Fib extensions set the take-profit targets`,
+      reason: `${describeDivergence(candles, divergence)} -- entering immediately; Fib extensions set the take-profit targets`,
       stopLossPrice,
       // Partial exit at the 1.382 extension ("pink"), final exit at the
       // 2.272 extension ("orange") -- see main.ts for how much is sold at
@@ -99,7 +125,7 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
   return {
     market,
     action: "enter_short",
-    reason: `Bearish RSI divergence at pivot ${divergence.priceAtPivot} (RSI ${divergence.rsiAtPivot.toFixed(1)}, down from an overbought ${divergence.prevRsiAtPivot.toFixed(1)} at the prior high) -- entering immediately; Fib extensions set the take-profit targets`,
+    reason: `${describeDivergence(candles, divergence)} -- entering immediately; Fib extensions set the take-profit targets`,
     stopLossPrice,
     partialTakeProfitPrice: fib.neg382,
     finalTakeProfitPrice: fib.neg1272,

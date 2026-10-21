@@ -49,6 +49,8 @@ export function findDivergence(
         type: "bullish",
         pivotIndex: curr.index,
         priceAtPivot: curr.price,
+        prevPivotIndex: prev.index,
+        prevPriceAtPivot: prev.price,
         rsiAtPivot: curr.rsi,
         prevRsiAtPivot: prev.rsi,
       };
@@ -63,6 +65,8 @@ export function findDivergence(
         type: "bearish",
         pivotIndex: curr.index,
         priceAtPivot: curr.price,
+        prevPivotIndex: prev.index,
+        prevPriceAtPivot: prev.price,
         rsiAtPivot: curr.rsi,
         prevRsiAtPivot: prev.rsi,
       };

@@ -14,6 +14,9 @@ export interface DivergenceSignal {
   // index into the candle array where the second (confirming) pivot sits
   pivotIndex: number;
   priceAtPivot: number;
+  // the earlier of the two compared pivots -- where it sits and its price
+  prevPivotIndex: number;
+  prevPriceAtPivot: number;
   rsiAtPivot: number;
   // RSI at the earlier of the two compared pivots. This is the one that's
   // checked against the oversold/overbought threshold -- by definition of
