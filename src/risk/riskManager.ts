@@ -7,6 +7,12 @@ export interface SizingInput {
   stopLossPrice: number;
   openPositions: OpenPosition[];
   market: string;
+  /**
+   * Your own money already committed as margin across ALL open positions.
+   * Live mode passes Phoenix's figures (covers positions the bot isn't
+   * tracking too); otherwise the tracked positions' recorded collateral.
+   */
+  committedMarginUsd?: number;
 }
 
 export interface SizingResult {
@@ -45,20 +51,26 @@ export function sizePosition(input: SizingInput): SizingResult {
   const riskUsd = equityUsd * (r.maxRiskPerTradePct / 100);
   const riskBasedSizeUsd = riskUsd / stopDistancePct;
 
+  // The exposure caps are measured in YOUR MONEY -- margin actually
+  // committed -- not leveraged position value (owner's rule, 2026-10-21).
+  // MAX_SINGLE_ASSET_EXPOSURE_PCT = 21 means a trade may tie up 21% of the
+  // account as margin; at MAX_LEVERAGE 3 that's a position worth 63% of
+  // the account. MAX_TOTAL_EXPOSURE_PCT caps the margin across all open
+  // trades. Every trade is posted at exactly MAX_LEVERAGE (isolated
+  // collateral = notional / MAX_LEVERAGE), so margin room converts to
+  // position size by multiplying by it.
+  const leverage = r.maxLeverage;
+  const committedMarginUsd =
+    input.committedMarginUsd ?? openPositions.reduce((sum, p) => sum + p.collateralUsd, 0);
+  const roomUnderTotalExposureUsd = (equityUsd * (r.maxTotalExposurePct / 100) - committedMarginUsd) * leverage;
+
+  const marketMarginUsd = openPositions.filter((p) => p.market === market).reduce((sum, p) => sum + p.collateralUsd, 0);
+  const roomUnderAssetExposureUsd = (equityUsd * (r.maxSingleAssetExposurePct / 100) - marketMarginUsd) * leverage;
+
+  // Account-level sanity ceiling: total position value <= MAX_LEVERAGE x
+  // account. Normally implied by the margin caps above.
   const currentExposureUsd = openPositions.reduce((sum, p) => sum + p.size * p.entryPrice, 0);
-  const roomUnderTotalExposureUsd = equityUsd * (r.maxTotalExposurePct / 100) - currentExposureUsd;
-
-  const currentAssetExposureUsd = openPositions
-    .filter((p) => p.market === market)
-    .reduce((sum, p) => sum + p.size * p.entryPrice, 0);
-  const roomUnderAssetExposureUsd = equityUsd * (r.maxSingleAssetExposurePct / 100) - currentAssetExposureUsd;
-
-  // Leverage cap: total notional exposure / equity. Phoenix sets actual
-  // tradeable leverage via per-market tiers, not a value this bot sends --
-  // this is a bot-side sanity ceiling on top of whatever the market allows.
-  // The room THIS trade has under it is maxLeverage*equity minus whatever
-  // notional is already open.
-  const roomUnderLeverageUsd = equityUsd * r.maxLeverage - currentExposureUsd;
+  const roomUnderLeverageUsd = equityUsd * leverage - currentExposureUsd;
 
   const sizeUsd = Math.min(riskBasedSizeUsd, roomUnderTotalExposureUsd, roomUnderAssetExposureUsd, roomUnderLeverageUsd);
 
@@ -71,7 +83,7 @@ export function sizePosition(input: SizingInput): SizingResult {
   if (sizeUsd < r.minTradeUsd) {
     return {
       allowed: false,
-      reason: `Only $${sizeUsd.toFixed(2)} of room left under the exposure/leverage caps -- below the $${r.minTradeUsd} minimum trade size`,
+      reason: `Only $${sizeUsd.toFixed(2)} of position room left under the exposure caps -- below the $${r.minTradeUsd} minimum trade size`,
     };
   }
 
@@ -83,7 +95,7 @@ export function sizePosition(input: SizingInput): SizingResult {
     sizeUsd,
     reason: sizeBasedOnRisk
       ? undefined
-      : `Sized down from the risk-based ${riskBasedSizeUsd.toFixed(2)} USD to ${sizeUsd.toFixed(2)} USD to stay within the exposure/leverage caps`,
+      : `Sized down from the risk-based ${riskBasedSizeUsd.toFixed(2)} USD to ${sizeUsd.toFixed(2)} USD (${(sizeUsd / leverage).toFixed(2)} USD of your money at ${leverage}x) to stay within the exposure caps`,
   };
 }
 

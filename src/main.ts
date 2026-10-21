@@ -242,6 +242,14 @@ async function runCycleInner(vulcan: VulcanClient) {
       stopLossPrice: decision.stopLossPrice!,
       openPositions,
       market,
+      // Live: margin Phoenix actually holds across every open position.
+      // Includes trades opened earlier in this same cycle via the tracked
+      // positions' recorded collateral, since livePositions predates them.
+      committedMarginUsd:
+        config.mode === "live"
+          ? livePositions.reduce((sum, p) => sum + (p.collateralUsd ?? 0), 0) +
+            openPositions.filter((p) => !livePositions.some((l) => l.market === p.market)).reduce((sum, p) => sum + p.collateralUsd, 0)
+          : undefined,
     });
 
     if (!sizing.allowed) {
@@ -262,7 +270,7 @@ async function runCycleInner(vulcan: VulcanClient) {
     });
 
     void notifyDiscord(
-      `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${sizing.sizeUsd!.toFixed(2)} notional, stop $${decision.stopLossPrice?.toFixed(4)}, targets $${decision.partialTakeProfitPrice?.toFixed(4)} / $${decision.finalTakeProfitPrice?.toFixed(4)}\n${decision.reason}`
+      `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${(sizing.sizeUsd! / config.risk.maxLeverage).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), stop $${decision.stopLossPrice?.toFixed(4)}, targets $${decision.partialTakeProfitPrice?.toFixed(4)} / $${decision.finalTakeProfitPrice?.toFixed(4)}\n${decision.reason}`
     );
 
     // Real dollars committed = isolated margin collateral, not the full
