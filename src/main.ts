@@ -24,6 +24,8 @@ const untrackedWarned = new Set<string>();
 const tpFailures = new Map<string, number>();
 // Supertrend: candle time of the last flip acted on, per market.
 const supertrendActed = new Map<string, number>();
+// Last Discord alert about a failed entry, per market (at most hourly).
+const entryFailureNotified = new Map<string, number>();
 
 async function main() {
   const vulcan = new VulcanClient();
@@ -211,148 +213,162 @@ async function runCycleInner(vulcan: VulcanClient) {
   if (circuitBreaker.isTripped()) return;
 
   for (const market of config.markets) {
-    if (openPositions.some((p) => p.market === market)) continue; // already in this market
+    try {
+      if (openPositions.some((p) => p.market === market)) continue; // already in this market
 
-    // Second, independent guard: never enter a market Phoenix/the paper
-    // ledger says already has an open position, whatever this process
-    // remembers. Local memory has been wrong before (lost on restart; and
-    // the " [iso]" symbol mismatch made it forget a live position every
-    // cycle, stacking three NBIS buys) -- the exchange's own list is the
-    // authority on what's actually open.
-    if (livePositions.some((p) => p.market === market)) {
-      if (!untrackedWarned.has(market)) {
-        untrackedWarned.add(market);
-        logger.warn("Open position this bot isn't tracking -- not adding to it, and not managing its take-profit", { market });
-        void notifyDiscord(
-          config.mode === "paper"
-            ? `ℹ️ **[PAPER] ${market}: simulated position from an earlier run** -- not tracked, so the bot won't add to it. No real funds involved.`
-            : `⚠️ **${market}: open position the bot isn't tracking** -- it won't add to it or manage its take-profit. Any stop-loss already on Phoenix stays active. Manage or close it on phoenix.trade.`
-        );
+      // Second, independent guard: never enter a market Phoenix/the paper
+      // ledger says already has an open position, whatever this process
+      // remembers. Local memory has been wrong before (lost on restart; and
+      // the " [iso]" symbol mismatch made it forget a live position every
+      // cycle, stacking three NBIS buys) -- the exchange's own list is the
+      // authority on what's actually open.
+      if (livePositions.some((p) => p.market === market)) {
+        if (!untrackedWarned.has(market)) {
+          untrackedWarned.add(market);
+          logger.warn("Open position this bot isn't tracking -- not adding to it, and not managing its take-profit", { market });
+          void notifyDiscord(
+            config.mode === "paper"
+              ? `ℹ️ **[PAPER] ${market}: simulated position from an earlier run** -- not tracked, so the bot won't add to it. No real funds involved.`
+              : `⚠️ **${market}: open position the bot isn't tracking** -- it won't add to it or manage its take-profit. Any stop-loss already on Phoenix stays active. Manage or close it on phoenix.trade.`
+          );
+        }
+        continue;
       }
-      continue;
-    }
 
-    const candles = await vulcan.getRecentCandles(market);
-    const currentPrice = candles[candles.length - 1]?.close;
-    if (!currentPrice) continue;
+      const candles = await vulcan.getRecentCandles(market);
+      const currentPrice = candles[candles.length - 1]?.close;
+      if (!currentPrice) continue;
 
-    const mode = config.strategy.mode;
-    let decision = mode === "supertrend" ? evaluateSupertrendEntry(market, candles, currentPrice) : evaluateEntry(market, candles, currentPrice);
-    if (decision.action === "hold" && mode === "both") {
-      const st = evaluateSupertrendEntry(market, candles, currentPrice);
-      decision = st.action === "hold" ? { ...decision, reason: `${decision.reason}; ${st.reason}` } : st;
-    }
-    // A flip stays "the last finished candle" for a whole candle -- act on
-    // each one once, even if the trade is stopped out before the next.
-    if (decision.strategy === "supertrend" && decision.signalTime !== undefined) {
-      if (supertrendActed.get(market) === decision.signalTime) {
-        decision = { market, action: "hold", reason: "Already traded this Supertrend flip" };
+      const mode = config.strategy.mode;
+      let decision = mode === "supertrend" ? evaluateSupertrendEntry(market, candles, currentPrice) : evaluateEntry(market, candles, currentPrice);
+      if (decision.action === "hold" && mode === "both") {
+        const st = evaluateSupertrendEntry(market, candles, currentPrice);
+        decision = st.action === "hold" ? { ...decision, reason: `${decision.reason}; ${st.reason}` } : st;
       }
-    }
+      // A flip stays "the last finished candle" for a whole candle -- act on
+      // each one once, even if the trade is stopped out before the next.
+      if (decision.strategy === "supertrend" && decision.signalTime !== undefined) {
+        if (supertrendActed.get(market) === decision.signalTime) {
+          decision = { market, action: "hold", reason: "Already traded this Supertrend flip" };
+        }
+      }
 
-    if (decision.action === "hold") {
-      logDecision({ market, action: "hold", inputs: { currentPrice }, reasoning: decision.reason });
-      continue;
-    }
+      if (decision.action === "hold") {
+        logDecision({ market, action: "hold", inputs: { currentPrice }, reasoning: decision.reason });
+        continue;
+      }
 
-    const side = decision.action === "enter_long" ? "bid" : "ask";
-    const sizing = sizePosition({
-      equityUsd,
-      entryPrice: currentPrice,
-      stopLossPrice: decision.stopLossPrice!,
-      openPositions,
-      market,
-      // Live: margin Phoenix actually holds across every open position.
-      // Includes trades opened earlier in this same cycle via the tracked
-      // positions' recorded collateral, since livePositions predates them.
-      committedMarginUsd:
-        config.mode === "live"
-          ? livePositions.reduce((sum, p) => sum + (p.collateralUsd ?? 0), 0) +
-            openPositions.filter((p) => !livePositions.some((l) => l.market === p.market)).reduce((sum, p) => sum + p.collateralUsd, 0)
-          : undefined,
-    });
-
-    if (!sizing.allowed) {
-      logDecision({
+      const side = decision.action === "enter_long" ? "bid" : "ask";
+      const sizing = sizePosition({
+        equityUsd,
+        entryPrice: currentPrice,
+        stopLossPrice: decision.stopLossPrice!,
+        openPositions,
         market,
-        action: "hold",
-        inputs: { currentPrice, decision },
-        reasoning: `Signal valid but risk check blocked entry: ${sizing.reason}`,
+        // Live: margin Phoenix actually holds across every open position.
+        // Includes trades opened earlier in this same cycle via the tracked
+        // positions' recorded collateral, since livePositions predates them.
+        committedMarginUsd:
+          config.mode === "live"
+            ? livePositions.reduce((sum, p) => sum + (p.collateralUsd ?? 0), 0) +
+              openPositions.filter((p) => !livePositions.some((l) => l.market === p.market)).reduce((sum, p) => sum + p.collateralUsd, 0)
+            : undefined,
       });
-      continue;
-    }
 
-    await vulcan.openPosition({
-      market,
-      side,
-      sizeUsd: sizing.sizeUsd!,
-      stopLossPriceUsd: decision.stopLossPrice,
-    });
-
-    void notifyDiscord(
-      `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${(sizing.sizeUsd! / config.risk.maxLeverage).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
-        decision.strategy === "supertrend"
-          ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (Supertrend line), no take-profit -- exits when it flips back`
-          : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`
-      }\n${decision.reason}`
-    );
-
-    // Real dollars committed = isolated margin collateral, not the full
-    // leveraged notional -- this is what the partial take-profit recovers.
-    // Mirrors the same notional/MAX_LEVERAGE math vulcanClient.openPosition
-    // uses to size the actual --collateral flag in live mode.
-    const collateralUsd = sizing.sizeUsd! / config.risk.maxLeverage;
-
-    const position: OpenPosition = {
-      market,
-      side,
-      size: sizing.sizeBaseAsset!,
-      originalSize: sizing.sizeBaseAsset!,
-      collateralUsd,
-      entryPrice: currentPrice,
-      stopLossPrice: decision.stopLossPrice!,
-      partialTakeProfitPrice: decision.partialTakeProfitPrice,
-      finalTakeProfitPrice: decision.finalTakeProfitPrice,
-      partialTaken: false,
-      strategy: decision.strategy ?? "divergence",
-      openedAt: Date.now(),
-    };
-    openPositions.push(position);
-    if (decision.strategy === "supertrend" && decision.signalTime !== undefined) supertrendActed.set(market, decision.signalTime);
-
-    // Live: put both take-profit stages on Phoenix right away, sized from
-    // the real filled size. If this fails (e.g. the position list hasn't
-    // caught up yet), the existing-positions loop retries next cycle.
-    if (config.mode === "live" && position.partialTakeProfitPrice !== undefined) {
-      try {
-        const fresh = await vulcan.listOpenPositions();
-        await placeNativeTakeProfits(
-          vulcan,
-          position,
-          currentPrice,
-          fresh.find((p) => p.market === market && p.side === side)
-        );
-      } catch (err) {
-        logger.warn("Couldn't place take-profit orders right after entry -- will retry next cycle", {
+      if (!sizing.allowed) {
+        logDecision({
           market,
-          error: err instanceof Error ? err.message : String(err),
+          action: "hold",
+          inputs: { currentPrice, decision },
+          reasoning: `Signal valid but risk check blocked entry: ${sizing.reason}`,
         });
+        continue;
       }
-    }
 
-    logDecision({
-      market,
-      action: decision.action,
-      inputs: {
-        currentPrice,
-        stopLossPrice: decision.stopLossPrice,
+      await vulcan.openPosition({
+        market,
+        side,
+        sizeUsd: sizing.sizeUsd!,
+        stopLossPriceUsd: decision.stopLossPrice,
+      });
+
+      void notifyDiscord(
+        `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${(sizing.sizeUsd! / config.risk.maxLeverage).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
+          decision.strategy === "supertrend"
+            ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (Supertrend line), no take-profit -- exits when it flips back`
+            : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`
+        }\n${decision.reason}`
+      );
+
+      // Real dollars committed = isolated margin collateral, not the full
+      // leveraged notional -- this is what the partial take-profit recovers.
+      // Mirrors the same notional/MAX_LEVERAGE math vulcanClient.openPosition
+      // uses to size the actual --collateral flag in live mode.
+      const collateralUsd = sizing.sizeUsd! / config.risk.maxLeverage;
+
+      const position: OpenPosition = {
+        market,
+        side,
+        size: sizing.sizeBaseAsset!,
+        originalSize: sizing.sizeBaseAsset!,
+        collateralUsd,
+        entryPrice: currentPrice,
+        stopLossPrice: decision.stopLossPrice!,
         partialTakeProfitPrice: decision.partialTakeProfitPrice,
         finalTakeProfitPrice: decision.finalTakeProfitPrice,
-        collateralUsd,
-      },
-      sizeUsd: sizing.sizeUsd,
-      reasoning: sizing.reason ? `${decision.reason} (${sizing.reason})` : decision.reason,
-    });
+        partialTaken: false,
+        strategy: decision.strategy ?? "divergence",
+        openedAt: Date.now(),
+      };
+      openPositions.push(position);
+      if (decision.strategy === "supertrend" && decision.signalTime !== undefined) supertrendActed.set(market, decision.signalTime);
+
+      // Live: put both take-profit stages on Phoenix right away, sized from
+      // the real filled size. If this fails (e.g. the position list hasn't
+      // caught up yet), the existing-positions loop retries next cycle.
+      if (config.mode === "live" && position.partialTakeProfitPrice !== undefined) {
+        try {
+          const fresh = await vulcan.listOpenPositions();
+          await placeNativeTakeProfits(
+            vulcan,
+            position,
+            currentPrice,
+            fresh.find((p) => p.market === market && p.side === side)
+          );
+        } catch (err) {
+          logger.warn("Couldn't place take-profit orders right after entry -- will retry next cycle", {
+            market,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      logDecision({
+        market,
+        action: decision.action,
+        inputs: {
+          currentPrice,
+          stopLossPrice: decision.stopLossPrice,
+          partialTakeProfitPrice: decision.partialTakeProfitPrice,
+          finalTakeProfitPrice: decision.finalTakeProfitPrice,
+          collateralUsd,
+        },
+        sizeUsd: sizing.sizeUsd,
+        reasoning: sizing.reason ? `${decision.reason} (${sizing.reason})` : decision.reason,
+      });
+    } catch (err) {
+      // One market's failure (e.g. an order Solana rejects at simulation)
+      // used to abort the whole cycle, so every market after it in the
+      // list went unchecked until it stopped failing (live MON short,
+      // 2026-10-23, blocked VVV..MORPHO every minute). Log it, alert
+      // at most hourly, and move on to the next market.
+      const message = err instanceof Error ? err.message : String(err);
+      logger.error("Entry failed for this market -- moving on to the next", { market, error: message });
+      if (Date.now() - (entryFailureNotified.get(market) ?? 0) > 60 * 60 * 1000) {
+        entryFailureNotified.set(market, Date.now());
+        void notifyDiscord(`⚠️ **${market}: trade signal, but the order failed** -- nothing was traded. ${message.slice(0, 500)}`);
+      }
+    }
   }
 }
 
