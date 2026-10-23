@@ -1,5 +1,6 @@
-import type { Candle, DivergenceSignal, OpenPosition, TradeDecision } from "./types.js";
+import type { Candle, DivergenceSignal, FibLevels, OpenPosition, TradeDecision } from "./types.js";
 import { findDivergence, findFibSwing } from "./indicators/divergence.js";
+import { findRetestFib } from "./indicators/retestFib.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
 import { config } from "./config.js";
@@ -78,6 +79,42 @@ export function targetsNotBeyondEntry(
   } the current price ($${entry}) -- price has already moved past them, so there's no profit target to aim for`;
 }
 
+/**
+ * Draws the take-profit Fib for a setup, per FIB_ANCHOR_MODE:
+ *  - "retest" (default): the owner's ChartPrime method -- 0 at the bottom
+ *    (top, for shorts) of the structure since the last FIB_SWING_DEPTH-
+ *    candle extreme, 1 at that swing's most-retested Fibonacci-sequence
+ *    level. See indicators/retestFib.ts.
+ *  - "peak": 0 at the lowest low within FIB_LOOKBACK_CANDLES, 1 at the
+ *    last swing high before it (mirrored for shorts).
+ * Targets are the 1.382 / 2.272 extensions beyond the 1 either way.
+ * `anchors` says where the 0 and 1 landed, for the decision log/Discord.
+ */
+export function drawTakeProfitFib(
+  candles: Candle[],
+  direction: "bullish" | "bearish"
+): { fib: FibLevels; anchors: string } | null {
+  const bull = direction === "bullish";
+  if (config.strategy.fibAnchorMode === "peak") {
+    const swing = findFibSwing(candles, config.strategy.fibLookbackCandles, direction);
+    if (!swing) return null;
+    const zero = bull ? candles[swing.zeroIndex].low : candles[swing.zeroIndex].high;
+    const one = bull ? candles[swing.oneIndex].high : candles[swing.oneIndex].low;
+    return {
+      fib: computeFibLevels(zero, one),
+      anchors: `0 ${px(zero)} (${bull ? "low" : "high"} at ${candleTime(candles, swing.zeroIndex)}), 1 ${px(one)} (last ${bull ? "peak" : "dip"} before it)`,
+    };
+  }
+  const r = findRetestFib(candles, direction, config.strategy.fibSwingDepth);
+  if (!r) return null;
+  return {
+    fib: computeFibLevels(r.zeroPrice, r.onePrice),
+    anchors: `0 ${px(r.zeroPrice)} (${bull ? "bottom" : "top"} of structure at ${candleTime(candles, r.zeroIndex)}), 1 ${px(r.onePrice)} (${
+      r.oneRetests > 0 ? `most-retested level, ${r.oneStep}/21 of the swing, crossed ${r.oneRetests}x` : "swing start -- no level retested"
+    })`,
+  };
+}
+
 export function evaluateEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
   const divergence = findDivergence(candles, {
     oversoldThreshold: config.strategy.rsiOversoldThreshold,
@@ -92,18 +129,16 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
   }
 
   if (divergence.type === "bullish") {
-    const swing = findFibSwing(candles, config.strategy.fibLookbackCandles, "bullish");
-    if (!swing) return { market, action: "hold", reason: "Bullish divergence but no swing high before the low to draw the Fib to" };
-
-    // 0 at the recent lowest low, 1 at the last swing high before it.
-    const fib = computeFibLevels(candles[swing.zeroIndex].low, candles[swing.oneIndex].high);
+    const drawn = drawTakeProfitFib(candles, "bullish");
+    if (!drawn) return { market, action: "hold", reason: "Bullish divergence but no price structure to draw the Fib on" };
+    const { fib, anchors } = drawn;
     const badTargets = targetsNotBeyondEntry("long", currentPrice, fib.neg382, fib.neg1272);
     if (badTargets) return { market, action: "hold", reason: `Bullish divergence, but ${badTargets}` };
     const stopLossPrice = computeStopLossPrice(currentPrice, "long");
     return {
       market,
       action: "enter_long",
-      reason: `${describeDivergence(candles, divergence)} -- entering immediately; Fib extensions set the take-profit targets`,
+      reason: `${describeDivergence(candles, divergence)}. Fib: ${anchors} -- entering immediately`,
       stopLossPrice,
       // Partial exit at the 1.382 extension ("pink"), final exit at the
       // 2.272 extension ("orange") -- see main.ts for how much is sold at
@@ -114,18 +149,16 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
   }
 
   // bearish
-  const swing = findFibSwing(candles, config.strategy.fibLookbackCandles, "bearish");
-  if (!swing) return { market, action: "hold", reason: "Bearish divergence but no swing low before the high to draw the Fib to" };
-
-  // Mirrored: 0 at the recent highest high, 1 at the last swing low before it.
-  const fib = computeFibLevels(candles[swing.zeroIndex].high, candles[swing.oneIndex].low);
+  const drawn = drawTakeProfitFib(candles, "bearish");
+  if (!drawn) return { market, action: "hold", reason: "Bearish divergence but no price structure to draw the Fib on" };
+  const { fib, anchors } = drawn;
   const badTargets = targetsNotBeyondEntry("short", currentPrice, fib.neg382, fib.neg1272);
   if (badTargets) return { market, action: "hold", reason: `Bearish divergence, but ${badTargets}` };
   const stopLossPrice = computeStopLossPrice(currentPrice, "short");
   return {
     market,
     action: "enter_short",
-    reason: `${describeDivergence(candles, divergence)} -- entering immediately; Fib extensions set the take-profit targets`,
+    reason: `${describeDivergence(candles, divergence)}. Fib: ${anchors} -- entering immediately`,
     stopLossPrice,
     partialTakeProfitPrice: fib.neg382,
     finalTakeProfitPrice: fib.neg1272,

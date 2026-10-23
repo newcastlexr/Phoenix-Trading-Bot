@@ -7,9 +7,8 @@
 // Then copy the printed JSON into the chart-check dashboard.
 import { VulcanClient } from "./execution/vulcanClient.js";
 import { computeRSI } from "./indicators/rsi.js";
-import { findDivergence, findFibSwing } from "./indicators/divergence.js";
-import { computeFibLevels } from "./indicators/fibonacci.js";
-import { evaluateEntry } from "./strategy.js";
+import { findDivergence } from "./indicators/divergence.js";
+import { evaluateEntry, drawTakeProfitFib } from "./strategy.js";
 import { config } from "./config.js";
 import type { FibLevels } from "./types.js";
 
@@ -23,15 +22,9 @@ async function main() {
   const divergence = findDivergence(candles);
   const decision = evaluateEntry(market, candles, currentPrice);
 
-  let fibAnchors: { zeroIndex: number; oneIndex: number } | null = null;
-  let fibLevels: FibLevels | null = null;
-  if (divergence?.type === "bullish") {
-    fibAnchors = findFibSwing(candles, config.strategy.fibLookbackCandles, "bullish");
-    if (fibAnchors) fibLevels = computeFibLevels(candles[fibAnchors.zeroIndex].low, candles[fibAnchors.oneIndex].high);
-  } else if (divergence?.type === "bearish") {
-    fibAnchors = findFibSwing(candles, config.strategy.fibLookbackCandles, "bearish");
-    if (fibAnchors) fibLevels = computeFibLevels(candles[fibAnchors.zeroIndex].high, candles[fibAnchors.oneIndex].low);
-  }
+  const drawn = divergence ? drawTakeProfitFib(candles, divergence.type) : null;
+  const fibAnchors: string | null = drawn?.anchors ?? null;
+  const fibLevels: FibLevels | null = drawn?.fib ?? null;
 
   const snapshot = {
     market,

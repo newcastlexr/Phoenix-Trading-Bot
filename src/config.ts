@@ -73,6 +73,14 @@ export const config = {
     // candles (owner's rule: "within 14-21 candles"); the 1 is the most
     // recent swing high before that low (mirrored for shorts).
     fibLookbackCandles: numEnv("FIB_LOOKBACK_CANDLES", 21),
+    // How the take-profit Fib's 0 and 1 are placed: "retest" (the owner's
+    // ChartPrime "Fibonacci Sequence Swing" method -- 1 at the most-retested
+    // level) or "peak" (1 at the last swing high before the low, using
+    // FIB_LOOKBACK_CANDLES). See strategy.ts drawTakeProfitFib.
+    fibAnchorMode: strEnv("FIB_ANCHOR_MODE", "retest") === "peak" ? ("peak" as const) : ("retest" as const),
+    // "retest" mode: candles a high/low must top to start a swing (the
+    // indicator's ZigZag Depth). Needs CANDLE_LOOKBACK >= this to see it all.
+    fibSwingDepth: numEnv("FIB_SWING_DEPTH", 150),
   },
 
   // Isolated margin caps a position's risk to its own posted collateral
