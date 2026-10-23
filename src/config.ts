@@ -61,6 +61,17 @@ export const config = {
   displayTimezone: strEnv("DISPLAY_TIMEZONE", "America/New_York"),
 
   strategy: {
+    // Which entry strategy runs: "divergence" (RSI divergence + Fib
+    // take-profits), "supertrend" (trade every Supertrend flip), or "both"
+    // (a market with no position takes whichever signals first; divergence
+    // is checked first).
+    mode: ((m) => (m === "supertrend" || m === "both" ? m : "divergence"))(strEnv("STRATEGY", "divergence")) as
+      | "divergence"
+      | "supertrend"
+      | "both",
+    // Supertrend inputs (TradingView defaults: ATR length 10, multiplier 3).
+    supertrendAtrLength: numEnv("SUPERTREND_ATR_LENGTH", 10),
+    supertrendMultiplier: numEnv("SUPERTREND_MULTIPLIER", 3),
     // Extra confluence filter on the entry signal itself: a bullish
     // divergence only triggers a trade if RSI was actually oversold (below
     // this) at the pivot, and a bearish divergence only triggers one if

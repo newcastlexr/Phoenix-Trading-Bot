@@ -1,6 +1,7 @@
 import type { Candle, DivergenceSignal, FibLevels, OpenPosition, TradeDecision } from "./types.js";
 import { findDivergence, findFibSwing } from "./indicators/divergence.js";
 import { findRetestFib } from "./indicators/retestFib.js";
+import { closedCandles, computeSupertrend, latestFlip } from "./indicators/supertrend.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
 import { config } from "./config.js";
@@ -201,4 +202,42 @@ export function reevaluatePosition(
   }
 
   return { stillValid: true, reason: "Original entry condition still holds" };
+}
+
+/**
+ * Supertrend strategy entry: act on a flip that happened on the most
+ * recent FINISHED candle -- green flip = long, red flip = short. The stop
+ * goes at the Supertrend line (a real Phoenix order); there's no
+ * take-profit, the position exits when Supertrend flips back.
+ */
+export function evaluateSupertrendEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
+  const { supertrendAtrLength: len, supertrendMultiplier: mult } = config.strategy;
+  const closed = closedCandles(candles, config.candleInterval);
+  const flip = latestFlip(closed, len, mult);
+  if (!flip) return { market, action: "hold", reason: `No Supertrend flip on the last finished ${config.candleInterval} candle` };
+  const long = flip.direction === "up";
+  // Price already back through the line since that close: the flip is failing.
+  if (long ? currentPrice <= flip.line : currentPrice >= flip.line) {
+    return { market, action: "hold", reason: `Supertrend flipped ${long ? "green" : "red"}, but price ($${currentPrice}) is already back ${long ? "below" : "above"} the line (${px(flip.line)})` };
+  }
+  return {
+    market,
+    action: long ? "enter_long" : "enter_short",
+    strategy: "supertrend",
+    signalTime: flip.candle.time,
+    reason: `Supertrend flipped ${long ? "green" : "red"} (${config.candleInterval}, ATR ${len} x ${mult}) on the candle at ${candleTime(closed, closed.length - 1)}: close ${px(flip.candle.close)} ${long ? "above" : "below"} the line ${px(flip.line)}. Stop at the line; exits when it flips back ${long ? "red" : "green"}`,
+    stopLossPrice: flip.line,
+  };
+}
+
+/** Supertrend position: exit reason if the last finished candle's trend is against it, else null. */
+export function supertrendExitReason(pos: OpenPosition, candles: Candle[]): string | null {
+  const closed = closedCandles(candles, config.candleInterval);
+  if (closed.length < config.strategy.supertrendAtrLength + 2) return null;
+  const st = computeSupertrend(closed, config.strategy.supertrendAtrLength, config.strategy.supertrendMultiplier);
+  const last = st[st.length - 1];
+  if (Number.isNaN(last.line)) return null;
+  const long = pos.side === "bid";
+  if (long === last.up) return null;
+  return `Supertrend flipped ${last.up ? "green" : "red"} on the candle at ${candleTime(closed, closed.length - 1)} (close ${px(closed[closed.length - 1].close)}, line ${px(last.line)})`;
 }

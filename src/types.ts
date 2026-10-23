@@ -65,6 +65,9 @@ export interface OpenPosition {
   // orders (vulcan trade set-tpsl). Phoenix then runs the exits; the bot
   // only watches for fills. Unset/false = not placed yet (or failed).
   nativeTakeProfit?: boolean;
+  // Which strategy opened it (unset = divergence, for older positions).
+  // Supertrend positions have no take-profit: they exit on the opposite flip.
+  strategy?: TradeStrategy;
   openedAt: number;
 }
 
@@ -76,4 +79,10 @@ export interface TradeDecision {
   stopLossPrice?: number;
   partialTakeProfitPrice?: number;
   finalTakeProfitPrice?: number;
+  /** Which strategy produced this decision (unset = divergence). */
+  strategy?: TradeStrategy;
+  /** Supertrend: open time of the finished candle the flip happened on. */
+  signalTime?: number;
 }
+
+export type TradeStrategy = "divergence" | "supertrend";

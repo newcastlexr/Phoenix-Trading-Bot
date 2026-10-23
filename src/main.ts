@@ -4,7 +4,7 @@ import { VulcanClient, type LivePosition } from "./execution/vulcanClient.js";
 import { planTakeProfits } from "./takeProfitPlan.js";
 import { CircuitBreaker } from "./risk/circuitBreaker.js";
 import { sizePosition } from "./risk/riskManager.js";
-import { evaluateEntry, reevaluatePosition, targetsNotBeyondEntry } from "./strategy.js";
+import { evaluateEntry, evaluateSupertrendEntry, reevaluatePosition, supertrendExitReason, targetsNotBeyondEntry } from "./strategy.js";
 import { loadPositions, savePositions } from "./state/positionStore.js";
 import { notifyDiscord } from "./notify/discord.js";
 import type { OpenPosition } from "./types.js";
@@ -22,6 +22,8 @@ const circuitBreaker = new CircuitBreaker();
 const untrackedWarned = new Set<string>();
 // Consecutive failures placing take-profit orders on Phoenix, per market.
 const tpFailures = new Map<string, number>();
+// Supertrend: candle time of the last flip acted on, per market.
+const supertrendActed = new Map<string, number>();
 
 async function main() {
   const vulcan = new VulcanClient();
@@ -104,7 +106,8 @@ async function runCycleInner(vulcan: VulcanClient) {
       // Live: both take-profit stages are real orders on Phoenix (placed at
       // entry, or here for positions that predate this / whose placement
       // failed). Phoenix runs the exits; reconcilePositions() notices fills.
-      if (!pos.nativeTakeProfit) {
+      // Supertrend positions have no take-profit -- they exit on the flip.
+      if (!pos.nativeTakeProfit && pos.strategy !== "supertrend") {
         const live = livePositions.find((p) => p.market === pos.market && p.side === pos.side);
         const outcome = await placeNativeTakeProfits(vulcan, pos, currentPrice, live);
         if (outcome === "closed") continue;
@@ -191,6 +194,11 @@ async function runCycleInner(vulcan: VulcanClient) {
     }
 
     const candles = await vulcan.getRecentCandles(pos.market);
+    if (pos.strategy === "supertrend") {
+      const flipReason = supertrendExitReason(pos, candles);
+      if (flipReason) await flattenPosition(vulcan, pos, flipReason);
+      continue;
+    }
     const fundingRate = await vulcan.getFundingRate(pos.market).catch(() => null);
     const { stillValid, reason: reevalReason } = reevaluatePosition(pos, candles, fundingRate);
     if (!stillValid) {
@@ -228,7 +236,19 @@ async function runCycleInner(vulcan: VulcanClient) {
     const currentPrice = candles[candles.length - 1]?.close;
     if (!currentPrice) continue;
 
-    const decision = evaluateEntry(market, candles, currentPrice);
+    const mode = config.strategy.mode;
+    let decision = mode === "supertrend" ? evaluateSupertrendEntry(market, candles, currentPrice) : evaluateEntry(market, candles, currentPrice);
+    if (decision.action === "hold" && mode === "both") {
+      const st = evaluateSupertrendEntry(market, candles, currentPrice);
+      decision = st.action === "hold" ? { ...decision, reason: `${decision.reason}; ${st.reason}` } : st;
+    }
+    // A flip stays "the last finished candle" for a whole candle -- act on
+    // each one once, even if the trade is stopped out before the next.
+    if (decision.strategy === "supertrend" && decision.signalTime !== undefined) {
+      if (supertrendActed.get(market) === decision.signalTime) {
+        decision = { market, action: "hold", reason: "Already traded this Supertrend flip" };
+      }
+    }
 
     if (decision.action === "hold") {
       logDecision({ market, action: "hold", inputs: { currentPrice }, reasoning: decision.reason });
@@ -270,7 +290,11 @@ async function runCycleInner(vulcan: VulcanClient) {
     });
 
     void notifyDiscord(
-      `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${(sizing.sizeUsd! / config.risk.maxLeverage).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), stop $${decision.stopLossPrice?.toFixed(4)}, targets $${decision.partialTakeProfitPrice?.toFixed(4)} / $${decision.finalTakeProfitPrice?.toFixed(4)}\n${decision.reason}`
+      `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${(sizing.sizeUsd! / config.risk.maxLeverage).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
+        decision.strategy === "supertrend"
+          ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (Supertrend line), no take-profit -- exits when it flips back`
+          : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`
+      }\n${decision.reason}`
     );
 
     // Real dollars committed = isolated margin collateral, not the full
@@ -290,14 +314,16 @@ async function runCycleInner(vulcan: VulcanClient) {
       partialTakeProfitPrice: decision.partialTakeProfitPrice,
       finalTakeProfitPrice: decision.finalTakeProfitPrice,
       partialTaken: false,
+      strategy: decision.strategy ?? "divergence",
       openedAt: Date.now(),
     };
     openPositions.push(position);
+    if (decision.strategy === "supertrend" && decision.signalTime !== undefined) supertrendActed.set(market, decision.signalTime);
 
     // Live: put both take-profit stages on Phoenix right away, sized from
     // the real filled size. If this fails (e.g. the position list hasn't
     // caught up yet), the existing-positions loop retries next cycle.
-    if (config.mode === "live") {
+    if (config.mode === "live" && position.partialTakeProfitPrice !== undefined) {
       try {
         const fresh = await vulcan.listOpenPositions();
         await placeNativeTakeProfits(
