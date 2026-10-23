@@ -62,6 +62,22 @@ export function sizePosition(input: SizingInput): SizingResult {
     return { allowed: false, reason: "Invalid stop-loss distance (zero or negative)" };
   }
 
+  // Liquidation check. An isolated position is liquidated once losses eat
+  // the posted margin down to the maintenance margin. Conservatively
+  // assume maintenance = half the initial margin at MAX_LEVERAGE (the
+  // pattern Phoenix showed: NBIS initial $3.34 / maintenance $1.67), so
+  // liquidation comes after a move of about marginPerNotional - 0.5 /
+  // MAX_LEVERAGE -- ~11% at 5x, ~26% at 2x. A stop past that never gets
+  // the chance to fire (Supertrend stops on daily candles can sit 15-30%
+  // away). Leave a 10% margin of error.
+  const liquidationDistancePct = marginPerNotional() - 0.5 / r.maxLeverage;
+  if (stopDistancePct >= liquidationDistancePct * 0.9) {
+    return {
+      allowed: false,
+      reason: `Stop is ${(stopDistancePct * 100).toFixed(1)}% away, but at ${r.maxLeverage}x the position would be liquidated after roughly a ${(liquidationDistancePct * 100).toFixed(0)}% move -- lower MAX_LEVERAGE to take trades with stops this wide`,
+    };
+  }
+
   const riskUsd = equityUsd * (r.maxRiskPerTradePct / 100);
   const riskBasedSizeUsd = riskUsd / stopDistancePct;
 
