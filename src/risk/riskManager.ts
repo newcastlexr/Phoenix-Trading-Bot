@@ -35,6 +35,20 @@ export interface SizingResult {
  * case (already at max positions, or no room left under any cap) is
  * actually rejected.
  */
+/**
+ * Your money posted as margin for a position of this size: position /
+ * MAX_LEVERAGE plus the COLLATERAL_BUFFER_PCT cushion. The one formula
+ * used for the --collateral sent to Phoenix, the bot's own records, the
+ * Discord message, and the exposure caps below.
+ */
+export function marginForNotional(notionalUsd: number): number {
+  return notionalUsd * marginPerNotional();
+}
+
+function marginPerNotional(): number {
+  return 1 / config.risk.maxLeverage + config.risk.collateralBufferPct / 100;
+}
+
 export function sizePosition(input: SizingInput): SizingResult {
   const { equityUsd, entryPrice, stopLossPrice, openPositions, market } = input;
   const r = config.risk;
@@ -56,16 +70,17 @@ export function sizePosition(input: SizingInput): SizingResult {
   // MAX_SINGLE_ASSET_EXPOSURE_PCT = 21 means a trade may tie up 21% of the
   // account as margin; at MAX_LEVERAGE 3 that's a position worth 63% of
   // the account. MAX_TOTAL_EXPOSURE_PCT caps the margin across all open
-  // trades. Every trade is posted at exactly MAX_LEVERAGE (isolated
-  // collateral = notional / MAX_LEVERAGE), so margin room converts to
-  // position size by multiplying by it.
+  // trades. Each trade posts marginForNotional() (position / MAX_LEVERAGE
+  // plus the fee cushion), so margin room converts to position size by
+  // dividing by that per-dollar margin.
   const leverage = r.maxLeverage;
   const committedMarginUsd =
     input.committedMarginUsd ?? openPositions.reduce((sum, p) => sum + p.collateralUsd, 0);
-  const roomUnderTotalExposureUsd = (equityUsd * (r.maxTotalExposurePct / 100) - committedMarginUsd) * leverage;
+  const perNotional = marginPerNotional();
+  const roomUnderTotalExposureUsd = (equityUsd * (r.maxTotalExposurePct / 100) - committedMarginUsd) / perNotional;
 
   const marketMarginUsd = openPositions.filter((p) => p.market === market).reduce((sum, p) => sum + p.collateralUsd, 0);
-  const roomUnderAssetExposureUsd = (equityUsd * (r.maxSingleAssetExposurePct / 100) - marketMarginUsd) * leverage;
+  const roomUnderAssetExposureUsd = (equityUsd * (r.maxSingleAssetExposurePct / 100) - marketMarginUsd) / perNotional;
 
   // Account-level sanity ceiling: total position value <= MAX_LEVERAGE x
   // account. Normally implied by the margin caps above.
@@ -95,7 +110,7 @@ export function sizePosition(input: SizingInput): SizingResult {
     sizeUsd,
     reason: sizeBasedOnRisk
       ? undefined
-      : `Sized down from the risk-based ${riskBasedSizeUsd.toFixed(2)} USD to ${sizeUsd.toFixed(2)} USD (${(sizeUsd / leverage).toFixed(2)} USD of your money at ${leverage}x) to stay within the exposure caps`,
+      : `Sized down from the risk-based ${riskBasedSizeUsd.toFixed(2)} USD to ${sizeUsd.toFixed(2)} USD (${marginForNotional(sizeUsd).toFixed(2)} USD of your money at ${leverage}x) to stay within the exposure caps`,
   };
 }
 

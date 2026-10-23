@@ -133,6 +133,12 @@ export const config = {
     // whatever scraps were left under the total-exposure cap: live LIT
     // $0.69 and MON $0.07 positions, all fees and no upside.
     minTradeUsd: numEnv("MIN_TRADE_USD", 5),
+    // Extra margin posted on top of position / MAX_LEVERAGE, as % of the
+    // position. At a market's max leverage the margin posted is exactly the
+    // minimum, and the trading fee + fill slippage come out of it at once:
+    // a live 5x MON short was rejected (needed $85.32, had $85.37 -> $85.23
+    // after costs). 1% covers the 0.035% fee plus slippage.
+    collateralBufferPct: numEnv("COLLATERAL_BUFFER_PCT", 1),
   },
 
   sentiment: {

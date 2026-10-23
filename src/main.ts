@@ -3,7 +3,7 @@ import { logger, logDecision } from "./logger.js";
 import { VulcanClient, type LivePosition } from "./execution/vulcanClient.js";
 import { planTakeProfits } from "./takeProfitPlan.js";
 import { CircuitBreaker } from "./risk/circuitBreaker.js";
-import { sizePosition } from "./risk/riskManager.js";
+import { marginForNotional, sizePosition } from "./risk/riskManager.js";
 import { evaluateEntry, evaluateSupertrendEntry, reevaluatePosition, supertrendExitReason, targetsNotBeyondEntry } from "./strategy.js";
 import { loadPositions, savePositions } from "./state/positionStore.js";
 import { notifyDiscord } from "./notify/discord.js";
@@ -293,7 +293,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       });
 
       void notifyDiscord(
-        `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${(sizing.sizeUsd! / config.risk.maxLeverage).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
+        `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${marginForNotional(sizing.sizeUsd!).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
           decision.strategy === "supertrend"
             ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (Supertrend line), no take-profit -- exits when it flips back`
             : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`
@@ -304,7 +304,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       // leveraged notional -- this is what the partial take-profit recovers.
       // Mirrors the same notional/MAX_LEVERAGE math vulcanClient.openPosition
       // uses to size the actual --collateral flag in live mode.
-      const collateralUsd = sizing.sizeUsd! / config.risk.maxLeverage;
+      const collateralUsd = marginForNotional(sizing.sizeUsd!);
 
       const position: OpenPosition = {
         market,

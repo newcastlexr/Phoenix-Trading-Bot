@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import { config } from "../config.js";
 import { logger } from "../logger.js";
 import type { Candle, Side } from "../types.js";
+import { marginForNotional } from "../risk/riskManager.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -395,7 +396,7 @@ export class VulcanClient {
       // pull, since cross-margin orders don't take a leverage parameter --
       // isolated collateral is what Phoenix actually uses to set it).
       if (config.isolatedMargin) {
-        const collateralUsd = params.sizeUsd / config.risk.maxLeverage;
+        const collateralUsd = marginForNotional(params.sizeUsd); // position / leverage + fee cushion
         args.push("--isolated", "--collateral", collateralUsd.toFixed(2));
       }
       const result = await runVulcan(args);
