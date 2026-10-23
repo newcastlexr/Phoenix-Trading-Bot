@@ -206,9 +206,10 @@ export function reevaluatePosition(
 
 /**
  * Supertrend strategy entry: act on a flip that happened on the most
- * recent FINISHED candle -- green flip = long, red flip = short. The stop
- * goes at the Supertrend line (a real Phoenix order); there's no
- * take-profit, the position exits when Supertrend flips back.
+ * recent FINISHED candle -- green flip = long, red flip = short. The exit
+ * is the flip back (a finished candle closing through the line); the
+ * Phoenix stop order sits SUPERTREND_STOP_ATR past the line as a safety
+ * net, so a wick through the line doesn't stop the trade out first.
  */
 export function evaluateSupertrendEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
   const { supertrendAtrLength: len, supertrendMultiplier: mult } = config.strategy;
@@ -220,13 +221,15 @@ export function evaluateSupertrendEntry(market: string, candles: Candle[], curre
   if (long ? currentPrice <= flip.line : currentPrice >= flip.line) {
     return { market, action: "hold", reason: `Supertrend flipped ${long ? "green" : "red"}, but price ($${currentPrice}) is already back ${long ? "below" : "above"} the line (${px(flip.line)})` };
   }
+  const k = config.strategy.supertrendStopAtr;
+  const safetyStop = long ? flip.line - k * flip.atr : flip.line + k * flip.atr;
   return {
     market,
     action: long ? "enter_long" : "enter_short",
     strategy: "supertrend",
     signalTime: flip.candle.time,
-    reason: `Supertrend flipped ${long ? "green" : "red"} (${config.candleInterval}, ATR ${len} x ${mult}) on the candle at ${candleTime(closed, closed.length - 1)}: close ${px(flip.candle.close)} ${long ? "above" : "below"} the line ${px(flip.line)}. Stop at the line; exits when it flips back ${long ? "red" : "green"}`,
-    stopLossPrice: flip.line,
+    reason: `Supertrend flipped ${long ? "green" : "red"} (${config.candleInterval}, ATR ${len} x ${mult}) on the candle at ${candleTime(closed, closed.length - 1)}: close ${px(flip.candle.close)} ${long ? "above" : "below"} the line ${px(flip.line)}. Exits when a finished candle closes back ${long ? "below" : "above"} the line; safety stop ${k} ATR past it at ${px(safetyStop)}`,
+    stopLossPrice: safetyStop,
   };
 }
 

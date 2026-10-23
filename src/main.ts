@@ -295,7 +295,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       void notifyDiscord(
         `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${marginForNotional(sizing.sizeUsd!).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
           decision.strategy === "supertrend"
-            ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (Supertrend line), no take-profit -- exits when it flips back`
+            ? `safety stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.supertrendStopAtr} ATR past the Supertrend line), no take-profit -- exits when a finished candle flips it back`
             : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`
         }\n${decision.reason}`
       );

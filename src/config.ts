@@ -72,6 +72,11 @@ export const config = {
     // Supertrend inputs (TradingView defaults: ATR length 10, multiplier 3).
     supertrendAtrLength: numEnv("SUPERTREND_ATR_LENGTH", 10),
     supertrendMultiplier: numEnv("SUPERTREND_MULTIPLIER", 3),
+    // Safety stop distance PAST the Supertrend line, in ATRs. The trade
+    // normally exits on the flip (a finished candle closing through the
+    // line); a stop exactly on the line would fire on any wick through it
+    // first. This stop only catches crashes / the bot being down.
+    supertrendStopAtr: numEnv("SUPERTREND_STOP_ATR", 1),
     // Extra confluence filter on the entry signal itself: a bullish
     // divergence only triggers a trade if RSI was actually oversold (below
     // this) at the pivot, and a bearish divergence only triggers one if

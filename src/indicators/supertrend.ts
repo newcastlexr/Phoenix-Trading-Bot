@@ -17,6 +17,7 @@ import type { Candle } from "../types.js";
 export interface SupertrendPoint {
   line: number; // NaN until ATR exists
   up: boolean; // true = uptrend (green)
+  atr: number; // the ATR behind the line (NaN until it exists)
 }
 
 export function computeSupertrend(candles: Candle[], atrLength = 10, multiplier = 3): SupertrendPoint[] {
@@ -55,7 +56,7 @@ export function computeSupertrend(candles: Candle[], atrLength = 10, multiplier 
     else up = !(c.close < lower);
 
     const line = Number.isNaN(atr) ? NaN : up ? lower : upper;
-    out.push({ line, up });
+    out.push({ line, up, atr });
 
     prevUpper = Number.isNaN(atr) ? NaN : upper;
     prevLower = Number.isNaN(atr) ? NaN : lower;
@@ -86,11 +87,11 @@ export function latestFlip(
   closed: Candle[],
   atrLength: number,
   multiplier: number
-): { direction: "up" | "down"; line: number; candle: Candle } | null {
+): { direction: "up" | "down"; line: number; atr: number; candle: Candle } | null {
   if (closed.length < atrLength + 2) return null;
   const st = computeSupertrend(closed, atrLength, multiplier);
   const last = st[st.length - 1];
   const prev = st[st.length - 2];
   if (Number.isNaN(last.line) || Number.isNaN(prev.line) || last.up === prev.up) return null;
-  return { direction: last.up ? "up" : "down", line: last.line, candle: closed[closed.length - 1] };
+  return { direction: last.up ? "up" : "down", line: last.line, atr: last.atr, candle: closed[closed.length - 1] };
 }
