@@ -48,6 +48,29 @@ with synthetic data and touches neither the network nor vulcan:
 npx tsx src/smoketest.ts
 ```
 
+### Backtest
+
+`src/backtest.ts` replays the strategies over real Phoenix candles (market
+data only -- no wallet, no orders) and compares normal sizing with MACD
+momentum sizing (50-100% of normal size, by how strong the MACD histogram
+is in the trade's direction, ranked against its last 200 candles). On
+Render, in the Shell:
+```bash
+node dist/backtest.js                 # MARKETS, last 1000 candles each
+node dist/backtest.js 2000 SOL BTC    # a candle count and/or markets
+CANDLE_INTERVAL=4h node dist/backtest.js   # try a setting without changing the bot
+```
+It uses the service's own settings and the live bot's own signal code
+(cross-checked trade-for-trade against the live entry/exit functions):
+signals on finished candles fill at the next candle's open; stops are
+checked inside each candle, filled at the open on a gap, and assumed to
+hit first when a candle touched both a stop and a target; trend
+strategies exit and reverse on the opposite signal; divergence takes both
+Fib stages (maker fee) and the early exit on an opposite divergence.
+Funding isn't replayed. `BACKTEST_STRATEGIES` (default
+`utbot,supertrend,divergence`) and `BACKTEST_MARGIN_USD` (default 10, the
+money each trade uses) adjust the run.
+
 ## Going live (after paper mode has proven out)
 
 ```bash
@@ -125,6 +148,7 @@ src/
   logger.ts                structured decision logging (console + trading-bot.log)
   main.ts                   the loop: reconcile positions, check circuit breaker, re-evaluate opens, look for new entries
   smoketest.ts              offline sanity check, no network/vulcan
+  backtest.ts               replays strategies over real candles (backtestEngine.ts; MACD in indicators/macd.ts)
 ```
 
 ## Open items worth deciding before a serious live run

@@ -1,0 +1,279 @@
+import type { Candle, OpenPosition } from "./types.js";
+import { config, candlesNeeded } from "./config.js";
+import { computeUtBot } from "./indicators/utbot.js";
+import { computeSupertrend } from "./indicators/supertrend.js";
+import { macdHistogram, momentumMultiplier } from "./indicators/macd.js";
+import { evaluateEntry, reevaluatePosition } from "./strategy.js";
+
+/**
+ * Replays the bot's strategies over FINISHED candles, the way the live bot
+ * trades them:
+ * - a signal on candle i fills at candle i+1's open (the bot acts about a
+ *   minute after the close), and is skipped if price is already back
+ *   through the line by then (same check the live bot makes);
+ * - stops are checked inside every candle and assumed to hit FIRST when a
+ *   candle could have hit both a stop and a target (pessimistic);
+ * - trend strategies exit at the next open after the opposite signal, and
+ *   reverse on it if it's also an entry signal (as the live bot does);
+ * - divergence trades take the two Fib take-profit stages (limit orders,
+ *   maker fee) and the early "opposite divergence" exit; funding isn't
+ *   replayed;
+ * - trades the live liquidation check would skip are skipped.
+ * Each trade's result is a fraction of the position's value, after fees.
+ * Each trade also carries its MACD momentum size (0.5-1.0x) so normal and
+ * momentum sizing can be compared on exactly the same trades.
+ */
+export type BtStrategy = "utbot" | "supertrend" | "divergence";
+
+export interface BtTrade {
+  market: string;
+  side: 1 | -1;
+  entryTime: number;
+  exitTime: number;
+  ret: number; // after fees, as a fraction of the position's value
+  mult: number; // momentum size multiplier for this trade
+  exit: "signal" | "stop" | "take-profit" | "early exit" | "still open";
+}
+
+function numEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  const v = Number(raw);
+  return raw !== undefined && raw !== "" && Number.isFinite(v) ? v : fallback;
+}
+const takerFee = () => numEnv("BACKTEST_TAKER_FEE_PCT", 0.035) / 100;
+const makerFee = () => numEnv("BACKTEST_MAKER_FEE_PCT", 0.005) / 100;
+
+/** Margin posted per $1 of position, as the live bot posts it. */
+export function marginPerNotional(): number {
+  return 1 / config.risk.maxLeverage + config.risk.collateralBufferPct / 100;
+}
+
+/** Same check as live sizing: skip when the stop sits at/after ~90% of the way to liquidation. */
+function stopPastLiquidation(entry: number, stop: number): boolean {
+  const liq = marginPerNotional() - 0.5 / config.risk.maxLeverage;
+  return Math.abs(stop - entry) / entry >= liq * 0.9;
+}
+
+interface TrendSignals {
+  /** 1 = long signal on candle i, -1 = short, 0 = none */
+  signal: (i: number) => 1 | -1 | 0;
+  /** the line price must still be beyond at entry (trailing stop / Supertrend line) */
+  line: (i: number, side: 1 | -1) => number;
+  exitLong: (i: number) => boolean;
+  exitShort: (i: number) => boolean;
+  stopFor: (i: number, side: 1 | -1) => number;
+  warmup: number;
+}
+
+function trendSignals(strategy: "utbot" | "supertrend", c: Candle[]): TrendSignals {
+  const s = config.strategy;
+  if (strategy === "utbot") {
+    const B = computeUtBot(c, s.utbotBuy.keyValue, s.utbotBuy.atrPeriod, s.utbotBuy.heikinAshi);
+    const S = computeUtBot(c, s.utbotSell.keyValue, s.utbotSell.atrPeriod, s.utbotSell.heikinAshi);
+    const k = s.utbotStopAtr;
+    return {
+      // Buy from the BUY copy = long, Sell from the SELL copy = short, both = conflicting
+      signal: (i) => (B[i].buy && S[i].sell ? 0 : B[i].buy ? 1 : S[i].sell ? -1 : 0),
+      line: (i, side) => (side === 1 ? B[i].stop : S[i].stop),
+      exitLong: (i) => S[i].sell,
+      exitShort: (i) => B[i].buy,
+      stopFor: (i, side) => (side === 1 ? B[i].stop - k * B[i].atr : S[i].stop + k * S[i].atr),
+      warmup: Math.max(s.utbotBuy.atrPeriod, s.utbotSell.atrPeriod), // live needs ATR+1 finished candles
+    };
+  }
+  const st = computeSupertrend(c, s.supertrendAtrLength, s.supertrendMultiplier);
+  const k = s.supertrendStopAtr;
+  const ok = (i: number) => i > 0 && !Number.isNaN(st[i].line) && !Number.isNaN(st[i - 1].line);
+  return {
+    signal: (i) => (ok(i) && st[i].up !== st[i - 1].up ? (st[i].up ? 1 : -1) : 0),
+    line: (i) => st[i].line,
+    exitLong: (i) => !Number.isNaN(st[i].line) && !st[i].up,
+    exitShort: (i) => !Number.isNaN(st[i].line) && st[i].up,
+    stopFor: (i, side) => (side === 1 ? st[i].line - k * st[i].atr : st[i].line + k * st[i].atr),
+    warmup: 1, // signal() already waits for the line to exist
+  };
+}
+
+function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Candle[], hist: number[]): BtTrade[] {
+  const sig = trendSignals(strategy, c);
+  const trades: BtTrade[] = [];
+  const fee = takerFee();
+  let pos: { side: 1 | -1; entry: number; stop: number; entryIndex: number; mult: number } | null = null;
+  const close = (exitPrice: number, i: number, exit: BtTrade["exit"], feeOut = fee) => {
+    const p = pos!;
+    const ret = (p.side * (exitPrice - p.entry)) / p.entry - fee - feeOut;
+    trades.push({ market, side: p.side, entryTime: c[p.entryIndex].time, exitTime: c[i].time, ret, mult: p.mult, exit });
+    pos = null;
+  };
+
+  for (let i = sig.warmup; i < c.length; i++) {
+    if (pos && i >= pos.entryIndex) {
+      const p = pos;
+      // A gap through the stop fills at the open, not the stop price.
+      const gapped = p.side === 1 ? c[i].open <= p.stop : c[i].open >= p.stop;
+      const hit = p.side === 1 ? c[i].low <= p.stop : c[i].high >= p.stop;
+      if (hit) close(gapped ? c[i].open : p.stop, i, "stop");
+      else if ((p.side === 1 ? sig.exitLong(i) : sig.exitShort(i)) && i + 1 < c.length) close(c[i + 1].open, i + 1, "signal");
+    }
+    if (!pos && i + 1 < c.length) {
+      const side = sig.signal(i);
+      if (side !== 0) {
+        const entry = c[i + 1].open;
+        const line = sig.line(i, side);
+        const stillBeyondLine = side === 1 ? entry > line : entry < line;
+        const stop = sig.stopFor(i, side);
+        if (stillBeyondLine && !stopPastLiquidation(entry, stop)) {
+          pos = { side, entry, stop, entryIndex: i + 1, mult: momentumMultiplier(hist, i, side) };
+        }
+      }
+    }
+  }
+  if (pos) close(c[c.length - 1].close, c.length - 1, "still open", 0);
+  return trades;
+}
+
+function simulateDivergence(market: string, c: Candle[], hist: number[]): BtTrade[] {
+  const trades: BtTrade[] = [];
+  const taker = takerFee();
+  const maker = makerFee();
+  const perNotional = marginPerNotional();
+  const window = candlesNeeded(); // the live bot sees this many candles
+  const warmup = 60;
+  const view = (i: number) => c.slice(Math.max(0, i + 1 - window), i + 1);
+  let pos: {
+    side: 1 | -1;
+    entry: number;
+    stop: number;
+    pink: number;
+    orange: number;
+    first: number; // fraction of the position sold at the first target
+    remaining: number;
+    realized: number;
+    entryIndex: number;
+    mult: number;
+    sim: OpenPosition;
+  } | null = null;
+
+  const finish = (i: number, exit: BtTrade["exit"]) => {
+    const p = pos!;
+    trades.push({ market, side: p.side, entryTime: c[p.entryIndex].time, exitTime: c[i].time, ret: p.realized - taker, mult: p.mult, exit });
+    pos = null;
+  };
+  const sell = (fraction: number, price: number, fee: number) => {
+    const p = pos!;
+    p.realized += (fraction * p.side * (price - p.entry)) / p.entry - fraction * fee;
+    p.remaining -= fraction;
+  };
+
+  for (let i = warmup; i < c.length; i++) {
+    if (pos && i >= pos.entryIndex) {
+      const p = pos;
+      const long = p.side === 1;
+      const reached = (price: number) => (long ? c[i].high >= price : c[i].low <= price);
+      if (long ? c[i].low <= p.stop : c[i].high >= p.stop) {
+        const gapped = long ? c[i].open <= p.stop : c[i].open >= p.stop;
+        sell(p.remaining, gapped ? c[i].open : p.stop, taker);
+        finish(i, "stop");
+      } else {
+        if (p.remaining > 0.999 && reached(p.pink)) sell(p.first, p.pink, maker);
+        if (p.remaining > 1e-9 && p.remaining < 0.999 && reached(p.orange)) sell(p.remaining, p.orange, maker);
+        if (p.remaining <= 1e-9) finish(i, "take-profit");
+        else if (i + 1 < c.length && !reevaluatePosition(p.sim, view(i), null).stillValid) {
+          sell(p.remaining, c[i + 1].open, taker);
+          finish(i + 1, "early exit");
+        }
+      }
+    }
+    if (!pos && i + 1 < c.length) {
+      const entry = c[i + 1].open;
+      const d = evaluateEntry(market, view(i), entry);
+      if (d.action === "enter_long" || d.action === "enter_short") {
+        const side: 1 | -1 = d.action === "enter_long" ? 1 : -1;
+        const stop = d.stopLossPrice!;
+        const pink = d.partialTakeProfitPrice!;
+        const orange = d.finalTakeProfitPrice!;
+        if (!stopPastLiquidation(entry, stop)) {
+          // First stage = collateral + PROFIT_SHARE_AT_PARTIAL_PCT of the profit at the first target
+          const recovery = perNotional + (config.risk.profitShareAtPartialPct / 100) * Math.max(0, (side * (pink - entry)) / entry);
+          let first = Math.min(1, (recovery * entry) / pink);
+          if (1 - first <= 0.01) first = 1; // too little left to ride: all out at the first target
+          pos = {
+            side, entry, stop, pink, orange, first, remaining: 1, realized: 0, entryIndex: i + 1,
+            mult: momentumMultiplier(hist, i, side),
+            sim: {
+              market, side: side === 1 ? "bid" : "ask", size: 1, originalSize: 1, entryPrice: entry,
+              collateralUsd: perNotional, stopLossPrice: stop, partialTaken: false, strategy: "divergence", openedAt: 0,
+            },
+          };
+        }
+      }
+    }
+  }
+  if (pos) {
+    const p = pos as { remaining: number };
+    sell(p.remaining, c[c.length - 1].close, 0);
+    finish(c.length - 1, "still open");
+  }
+  return trades;
+}
+
+/** All trades one strategy would have taken on one market's finished candles. */
+export function backtestMarket(market: string, closed: Candle[], strategy: BtStrategy): BtTrade[] {
+  const hist = macdHistogram(closed);
+  return strategy === "divergence" ? simulateDivergence(market, closed, hist) : simulateTrend(market, strategy, closed, hist);
+}
+
+export interface BtSummary {
+  trades: number;
+  wins: number;
+  /** Total profit, $ -- every trade using `marginUsd` of your money */
+  normalUsd: number;
+  normalWorstDropUsd: number;
+  /** Same trades, each scaled by its momentum size */
+  momentumUsd: number;
+  momentumWorstDropUsd: number;
+  avgMult: number;
+  /** Momentum profit per $ of size used, scaled back up to full size -- did the weighting pick better trades? */
+  momentumPerFullSizeUsd: number;
+  strong: { n: number; avgUsd: number }; // trades momentum would size >= 75%
+  weak: { n: number; avgUsd: number }; // trades it would size < 75%
+  exits: Record<string, number>;
+}
+
+export function summarize(trades: BtTrade[], marginUsd: number): BtSummary {
+  const notional = marginUsd / marginPerNotional();
+  const usd = (t: BtTrade) => t.ret * notional;
+  const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+  const worstDrop = (xs: number[]) => {
+    let peak = 0;
+    let cum = 0;
+    let worst = 0;
+    for (const x of xs) {
+      cum += x;
+      peak = Math.max(peak, cum);
+      worst = Math.min(worst, cum - peak);
+    }
+    return worst;
+  };
+  const ordered = [...trades].sort((a, b) => a.exitTime - b.exitTime);
+  const exits: Record<string, number> = {};
+  for (const t of trades) exits[t.exit] = (exits[t.exit] ?? 0) + 1;
+  const strong = trades.filter((t) => t.mult >= 0.75);
+  const weak = trades.filter((t) => t.mult < 0.75);
+  const avg = (ts: BtTrade[]) => (ts.length ? sum(ts.map(usd)) / ts.length : 0);
+  const totalMult = sum(trades.map((t) => t.mult));
+  const momentumUsd = sum(trades.map((t) => usd(t) * t.mult));
+  return {
+    trades: trades.length,
+    wins: trades.filter((t) => t.ret > 0).length,
+    normalUsd: sum(trades.map(usd)),
+    normalWorstDropUsd: worstDrop(ordered.map(usd)),
+    momentumUsd,
+    momentumWorstDropUsd: worstDrop(ordered.map((t) => usd(t) * t.mult)),
+    avgMult: trades.length ? totalMult / trades.length : 0,
+    momentumPerFullSizeUsd: totalMult > 0 ? (momentumUsd / totalMult) * trades.length : 0,
+    strong: { n: strong.length, avgUsd: avg(strong) },
+    weak: { n: weak.length, avgUsd: avg(weak) },
+    exits,
+  };
+}
