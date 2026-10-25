@@ -65,10 +65,10 @@ export const config = {
     // take-profits), "supertrend" (trade every Supertrend flip), or "both"
     // (a market with no position takes whichever signals first; divergence
     // is checked first).
-    mode: ((m) => (m === "supertrend" || m === "both" ? m : "divergence"))(strEnv("STRATEGY", "divergence")) as
-      | "divergence"
-      | "supertrend"
-      | "both",
+    // Which entry strategies run, checked in this order for a market with no
+    // position: comma-separated from divergence, supertrend, utbot (e.g.
+    // "utbot" or "supertrend,utbot"). "both" = divergence,supertrend.
+    strategies: parseStrategies(strEnv("STRATEGY", "divergence")),
     // Supertrend inputs (TradingView defaults: ATR length 10, multiplier 3).
     supertrendAtrLength: numEnv("SUPERTREND_ATR_LENGTH", 10),
     supertrendMultiplier: numEnv("SUPERTREND_MULTIPLIER", 3),
@@ -77,6 +77,15 @@ export const config = {
     // line); a stop exactly on the line would fire on any wick through it
     // first. This stop only catches crashes / the bot being down.
     supertrendStopAtr: numEnv("SUPERTREND_STOP_ATR", 1),
+    // UT Bot Alerts, run as two copies: the BUY copy's Buy signals open
+    // longs (and close shorts), the SELL copy's Sell signals open shorts
+    // (and close longs). Each falls back to the shared UTBOT_* value, then
+    // the script defaults (Key Value 1, ATR Period 10, Heikin Ashi off) --
+    // so with only UTBOT_* set, both copies are the same indicator.
+    utbotBuy: utbotSettings("BUY"),
+    utbotSell: utbotSettings("SELL"),
+    // Safety stop past the trailing line, in ATRs of the copy that signalled.
+    utbotStopAtr: numEnv("UTBOT_STOP_ATR", 1),
     // Extra confluence filter on the entry signal itself: a bullish
     // divergence only triggers a trade if RSI was actually oversold (below
     // this) at the pivot, and a bearish divergence only triggers one if
@@ -172,4 +181,37 @@ if (config.mode === "live" && !config.walletName) {
   throw new Error(
     "TRADING_MODE=live requires VULCAN_WALLET_NAME to be set (the wallet must already exist -- run `vulcan wallet create --name <name>` first)."
   );
+}
+
+function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot"> {
+  const known = ["divergence", "supertrend", "utbot"] as const;
+  const list = raw
+    .toLowerCase()
+    .split(",")
+    .map((x) => x.trim())
+    .flatMap((x) => (x === "both" ? ["divergence", "supertrend"] : [x]))
+    .filter((x): x is (typeof known)[number] => (known as readonly string[]).includes(x));
+  return list.length ? [...new Set(list)] : ["divergence"];
+}
+
+/**
+ * Candles to load per market: CANDLE_LOOKBACK, or more if a strategy's ATR
+ * needs it (UT Bot with ATR Period 300 needs 300+ finished candles before
+ * its first value) -- plus 100 to let the ATR settle and leave history.
+ */
+export function candlesNeeded(): number {
+  const s = config.strategy;
+  let n = config.candleLookback;
+  if (s.strategies.includes("utbot")) n = Math.max(n, s.utbotBuy.atrPeriod + 100, s.utbotSell.atrPeriod + 100);
+  if (s.strategies.includes("supertrend")) n = Math.max(n, s.supertrendAtrLength + 100);
+  return Math.ceil(n);
+}
+
+function utbotSettings(which: "BUY" | "SELL"): { keyValue: number; atrPeriod: number; heikinAshi: boolean } {
+  const bool = (v: string) => v.toLowerCase() === "true";
+  return {
+    keyValue: numEnv(`UTBOT_${which}_KEY_VALUE`, numEnv("UTBOT_KEY_VALUE", 1)),
+    atrPeriod: numEnv(`UTBOT_${which}_ATR_PERIOD`, numEnv("UTBOT_ATR_PERIOD", 10)),
+    heikinAshi: bool(strEnv(`UTBOT_${which}_HEIKIN_ASHI`, strEnv("UTBOT_HEIKIN_ASHI", "false"))),
+  };
 }

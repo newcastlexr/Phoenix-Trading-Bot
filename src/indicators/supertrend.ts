@@ -68,6 +68,11 @@ export function computeSupertrend(candles: Candle[], atrLength = 10, multiplier 
 
 const INTERVAL_SECONDS: Record<string, number> = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400 };
 
+/** Length of one candle in seconds (unknown interval -> 1 hour). */
+export function intervalSeconds(interval: string): number {
+  return INTERVAL_SECONDS[interval] ?? 3600;
+}
+
 /**
  * Candles that have actually closed. vulcan returns the still-forming
  * candle last, and Supertrend can flip and flip back inside a candle --

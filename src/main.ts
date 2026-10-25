@@ -4,10 +4,18 @@ import { VulcanClient, type LivePosition } from "./execution/vulcanClient.js";
 import { planTakeProfits } from "./takeProfitPlan.js";
 import { CircuitBreaker } from "./risk/circuitBreaker.js";
 import { marginForNotional, sizePosition } from "./risk/riskManager.js";
-import { evaluateEntry, evaluateSupertrendEntry, reevaluatePosition, supertrendExitReason, targetsNotBeyondEntry } from "./strategy.js";
+import {
+  evaluateEntry,
+  evaluateSupertrendEntry,
+  evaluateUtBotEntry,
+  reevaluatePosition,
+  supertrendExitReason,
+  targetsNotBeyondEntry,
+  utbotExitReason,
+} from "./strategy.js";
 import { loadPositions, savePositions } from "./state/positionStore.js";
 import { notifyDiscord } from "./notify/discord.js";
-import type { OpenPosition } from "./types.js";
+import { isTrendStrategy, type OpenPosition, type TradeDecision } from "./types.js";
 
 // Loaded from positions-state.json if a previous run left anything open --
 // a restart with no persisted state used to begin blind to its own
@@ -22,8 +30,8 @@ const circuitBreaker = new CircuitBreaker();
 const untrackedWarned = new Set<string>();
 // Consecutive failures placing take-profit orders on Phoenix, per market.
 const tpFailures = new Map<string, number>();
-// Supertrend: candle time of the last flip acted on, per market.
-const supertrendActed = new Map<string, number>();
+// Trend strategies: candle time of the last signal acted on, per "strategy:market".
+const signalActed = new Map<string, number>();
 // Last Discord alert about a failed entry, per market (at most hourly).
 const entryFailureNotified = new Map<string, number>();
 
@@ -109,7 +117,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       // entry, or here for positions that predate this / whose placement
       // failed). Phoenix runs the exits; reconcilePositions() notices fills.
       // Supertrend positions have no take-profit -- they exit on the flip.
-      if (!pos.nativeTakeProfit && pos.strategy !== "supertrend") {
+      if (!pos.nativeTakeProfit && !isTrendStrategy(pos.strategy)) {
         const live = livePositions.find((p) => p.market === pos.market && p.side === pos.side);
         const outcome = await placeNativeTakeProfits(vulcan, pos, currentPrice, live);
         if (outcome === "closed") continue;
@@ -196,8 +204,8 @@ async function runCycleInner(vulcan: VulcanClient) {
     }
 
     const candles = await vulcan.getRecentCandles(pos.market);
-    if (pos.strategy === "supertrend") {
-      const flipReason = supertrendExitReason(pos, candles);
+    if (isTrendStrategy(pos.strategy)) {
+      const flipReason = pos.strategy === "utbot" ? utbotExitReason(pos, candles) : supertrendExitReason(pos, candles);
       if (flipReason) await flattenPosition(vulcan, pos, flipReason);
       continue;
     }
@@ -239,19 +247,29 @@ async function runCycleInner(vulcan: VulcanClient) {
       const currentPrice = candles[candles.length - 1]?.close;
       if (!currentPrice) continue;
 
-      const mode = config.strategy.mode;
-      let decision = mode === "supertrend" ? evaluateSupertrendEntry(market, candles, currentPrice) : evaluateEntry(market, candles, currentPrice);
-      if (decision.action === "hold" && mode === "both") {
-        const st = evaluateSupertrendEntry(market, candles, currentPrice);
-        decision = st.action === "hold" ? { ...decision, reason: `${decision.reason}; ${st.reason}` } : st;
-      }
-      // A flip stays "the last finished candle" for a whole candle -- act on
-      // each one once, even if the trade is stopped out before the next.
-      if (decision.strategy === "supertrend" && decision.signalTime !== undefined) {
-        if (supertrendActed.get(market) === decision.signalTime) {
-          decision = { market, action: "hold", reason: "Already traded this Supertrend flip" };
+      // Run the configured strategies in order; the first that wants to
+      // enter wins. A trend signal stays "the last finished candle" for a
+      // whole candle -- act on each one once, even if stopped out before
+      // the next candle.
+      let decision: TradeDecision = { market, action: "hold", reason: "" };
+      const holdReasons: string[] = [];
+      for (const strat of config.strategy.strategies) {
+        let d =
+          strat === "supertrend"
+            ? evaluateSupertrendEntry(market, candles, currentPrice)
+            : strat === "utbot"
+              ? evaluateUtBotEntry(market, candles, currentPrice)
+              : evaluateEntry(market, candles, currentPrice);
+        if (d.action !== "hold" && d.signalTime !== undefined && signalActed.get(`${strat}:${market}`) === d.signalTime) {
+          d = { market, action: "hold", reason: `Already traded this ${strat === "utbot" ? "UT Bot signal" : "Supertrend flip"}` };
         }
+        if (d.action !== "hold") {
+          decision = d;
+          break;
+        }
+        holdReasons.push(d.reason);
       }
+      if (decision.action === "hold") decision = { market, action: "hold", reason: holdReasons.join("; ") };
 
       if (decision.action === "hold") {
         logDecision({ market, action: "hold", inputs: { currentPrice }, reasoning: decision.reason });
@@ -294,8 +312,8 @@ async function runCycleInner(vulcan: VulcanClient) {
 
       void notifyDiscord(
         `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${marginForNotional(sizing.sizeUsd!).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
-          decision.strategy === "supertrend"
-            ? `safety stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.supertrendStopAtr} ATR past the Supertrend line), no take-profit -- exits when a finished candle flips it back`
+          isTrendStrategy(decision.strategy)
+            ? `safety stop $${+decision.stopLossPrice!.toPrecision(6)} (${decision.strategy === "utbot" ? `${config.strategy.utbotStopAtr} ATR past the UT Bot trailing stop` : `${config.strategy.supertrendStopAtr} ATR past the Supertrend line`}), no take-profit -- exits on the opposite signal`
             : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`
         }\n${decision.reason}`
       );
@@ -321,7 +339,7 @@ async function runCycleInner(vulcan: VulcanClient) {
         openedAt: Date.now(),
       };
       openPositions.push(position);
-      if (decision.strategy === "supertrend" && decision.signalTime !== undefined) supertrendActed.set(market, decision.signalTime);
+      if (decision.strategy && decision.signalTime !== undefined) signalActed.set(`${decision.strategy}:${market}`, decision.signalTime);
 
       // Live: put both take-profit stages on Phoenix right away, sized from
       // the real filled size. If this fails (e.g. the position list hasn't

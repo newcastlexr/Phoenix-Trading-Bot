@@ -1,7 +1,8 @@
 import type { Candle, DivergenceSignal, FibLevels, OpenPosition, TradeDecision } from "./types.js";
 import { findDivergence, findFibSwing } from "./indicators/divergence.js";
 import { findRetestFib } from "./indicators/retestFib.js";
-import { closedCandles, computeSupertrend, latestFlip } from "./indicators/supertrend.js";
+import { closedCandles, computeSupertrend, intervalSeconds, latestFlip } from "./indicators/supertrend.js";
+import { computeUtBot } from "./indicators/utbot.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
 import { config } from "./config.js";
@@ -243,4 +244,73 @@ export function supertrendExitReason(pos: OpenPosition, candles: Candle[]): stri
   const long = pos.side === "bid";
   if (long === last.up) return null;
   return `Supertrend flipped ${last.up ? "green" : "red"} on the candle at ${candleTime(closed, closed.length - 1)} (close ${px(closed[closed.length - 1].close)}, line ${px(last.line)})`;
+}
+
+/** "Key 3, ATR 300, Heikin Ashi" -- for messages. */
+function utLabel(u: { keyValue: number; atrPeriod: number; heikinAshi: boolean }): string {
+  return `Key ${u.keyValue}, ATR ${u.atrPeriod}${u.heikinAshi ? ", Heikin Ashi" : ""}`;
+}
+
+/**
+ * UT Bot strategy entry, two copies: a Buy from the BUY copy on the most
+ * recent FINISHED candle opens a long; a Sell from the SELL copy opens a
+ * short (both on the same candle = conflicting, hold). The Phoenix stop
+ * sits UTBOT_STOP_ATR past the signalling copy's trailing line as a safety
+ * net; the real exit is the other copy's next signal (utbotExitReason).
+ */
+export function evaluateUtBotEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
+  const { utbotBuy: B, utbotSell: S, utbotStopAtr: k } = config.strategy;
+  const closed = closedCandles(candles, config.candleInterval);
+  const need = Math.max(B.atrPeriod, S.atrPeriod) + 1;
+  if (closed.length < need) {
+    return { market, action: "hold", reason: `UT Bot needs ${need}+ finished ${config.candleInterval} candles for ATR ${need - 1}; Phoenix returned ${closed.length}` };
+  }
+  const buyPt = computeUtBot(closed, B.keyValue, B.atrPeriod, B.heikinAshi).at(-1)!;
+  const sellPt = computeUtBot(closed, S.keyValue, S.atrPeriod, S.heikinAshi).at(-1)!;
+  const buy = buyPt.buy;
+  const sell = sellPt.sell;
+  if (!buy && !sell) return { market, action: "hold", reason: `No UT Bot signal on the last finished ${config.candleInterval} candle` };
+  if (buy && sell) return { market, action: "hold", reason: "UT Bot Buy and Sell on the same candle -- conflicting, holding" };
+
+  const long = buy;
+  const pt = long ? buyPt : sellPt;
+  const set = long ? B : S;
+  if (long ? currentPrice <= pt.stop : currentPrice >= pt.stop) {
+    return { market, action: "hold", reason: `UT Bot ${long ? "Buy" : "Sell"}, but price ($${currentPrice}) is already back ${long ? "below" : "above"} the trailing stop (${px(pt.stop)})` };
+  }
+  const safetyStop = long ? pt.stop - k * pt.atr : pt.stop + k * pt.atr;
+  return {
+    market,
+    action: long ? "enter_long" : "enter_short",
+    strategy: "utbot",
+    signalTime: closed[closed.length - 1].time,
+    reason: `UT Bot ${long ? "Buy" : "Sell"} (${config.candleInterval}, ${utLabel(set)}) on the candle at ${candleTime(closed, closed.length - 1)}: ${set.heikinAshi ? "Heikin Ashi close" : "close"} ${px(pt.src)} crossed ${long ? "above" : "below"} the trailing stop ${px(pt.stop)}. Exits on the next UT Bot ${long ? "Sell" : "Buy"}; safety stop ${k} ATR past the line at ${px(safetyStop)}`,
+    stopLossPrice: safetyStop,
+  };
+}
+
+/**
+ * UT Bot position: exit on the OTHER copy's first signal on a candle that
+ * finished after the trade opened -- a long exits on the SELL copy's next
+ * Sell, a short on the BUY copy's next Buy. A signal event, not the other
+ * copy's current state: a slow copy can sit "below" for days, and judging
+ * by state would close every new long a minute after it opened. Scanning
+ * all candles since entry also catches a signal missed while the bot was down.
+ */
+export function utbotExitReason(pos: OpenPosition, candles: Candle[]): string | null {
+  const { utbotBuy: B, utbotSell: S } = config.strategy;
+  const long = pos.side === "bid";
+  const set = long ? S : B;
+  const closed = closedCandles(candles, config.candleInterval);
+  if (closed.length < set.atrPeriod + 1) return null;
+  const pts = computeUtBot(closed, set.keyValue, set.atrPeriod, set.heikinAshi);
+  const len = intervalSeconds(config.candleInterval);
+  for (let i = 0; i < closed.length; i++) {
+    const closedAtMs = (closed[i].time + len) * 1000;
+    if (closedAtMs <= pos.openedAt) continue;
+    if (long ? pts[i].sell : pts[i].buy) {
+      return `UT Bot ${long ? "Sell" : "Buy"} (${utLabel(set)}) on the candle at ${candleTime(closed, i)}: ${set.heikinAshi ? "Heikin Ashi close" : "close"} ${px(pts[i].src)} crossed the trailing stop ${px(pts[i].stop)}`;
+    }
+  }
+  return null;
 }

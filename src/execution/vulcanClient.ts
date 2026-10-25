@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { config } from "../config.js";
+import { candlesNeeded, config } from "../config.js";
 import { logger } from "../logger.js";
 import type { Candle, Side } from "../types.js";
 import { marginForNotional } from "../risk/riskManager.js";
@@ -336,7 +336,7 @@ export class VulcanClient {
       "--interval",
       config.candleInterval,
       "--limit",
-      String(limitOverride ?? config.candleLookback),
+      String(limitOverride ?? candlesNeeded()),
     ]);
     const raw = Array.isArray(data) ? data : ((data as Record<string, unknown>)?.candles as unknown[]) ?? [];
     return (raw as Record<string, unknown>[]).map(toCandle);
