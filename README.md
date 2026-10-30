@@ -72,6 +72,11 @@ Funding isn't replayed. `BACKTEST_STRATEGIES` (default
 `utbot,supertrend,divergence`) and `BACKTEST_MARGIN_USD` (default 10, the
 money each trade uses) adjust the run.
 
+With `DISCORD_WEBHOOK_URL` set, the bot also runs the backtest once by
+itself after a deploy (in a separate process, so trading isn't slowed) and
+posts the results to Discord. `BACKTEST_RUN_ID` in `src/autoBacktest.ts`
+decides when it runs again; `BACKTEST_ON_START=false` turns it off.
+
 ## Going live (after paper mode has proven out)
 
 ```bash

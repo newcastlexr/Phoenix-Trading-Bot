@@ -15,6 +15,7 @@ import {
 } from "./strategy.js";
 import { loadPositions, savePositions } from "./state/positionStore.js";
 import { notifyDiscord } from "./notify/discord.js";
+import { runBacktestOnceInBackground } from "./autoBacktest.js";
 import { isTrendStrategy, type OpenPosition, type TradeDecision } from "./types.js";
 
 // Loaded from positions-state.json if a previous run left anything open --
@@ -48,6 +49,7 @@ async function main() {
     candleInterval: config.candleInterval,
     risk: config.risk,
   });
+  runBacktestOnceInBackground();
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
