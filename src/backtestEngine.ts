@@ -94,7 +94,7 @@ function trendSignals(strategy: "utbot" | "supertrend", c: Candle[]): TrendSigna
   };
 }
 
-function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Candle[], hist: number[]): BtTrade[] {
+function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Candle[], hist: number[], minMult: number): BtTrade[] {
   const sig = trendSignals(strategy, c);
   const trades: BtTrade[] = [];
   const fee = takerFee();
@@ -122,8 +122,9 @@ function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Cand
         const line = sig.line(i, side);
         const stillBeyondLine = side === 1 ? entry > line : entry < line;
         const stop = sig.stopFor(i, side);
-        if (stillBeyondLine && !stopPastLiquidation(entry, stop)) {
-          pos = { side, entry, stop, entryIndex: i + 1, mult: momentumMultiplier(hist, i, side) };
+        const mult = momentumMultiplier(hist, i, side);
+        if (stillBeyondLine && !stopPastLiquidation(entry, stop) && mult >= minMult) {
+          pos = { side, entry, stop, entryIndex: i + 1, mult };
         }
       }
     }
@@ -132,7 +133,7 @@ function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Cand
   return trades;
 }
 
-function simulateDivergence(market: string, c: Candle[], hist: number[]): BtTrade[] {
+function simulateDivergence(market: string, c: Candle[], hist: number[], minMult: number): BtTrade[] {
   const trades: BtTrade[] = [];
   const taker = takerFee();
   const maker = makerFee();
@@ -192,14 +193,15 @@ function simulateDivergence(market: string, c: Candle[], hist: number[]): BtTrad
         const stop = d.stopLossPrice!;
         const pink = d.partialTakeProfitPrice!;
         const orange = d.finalTakeProfitPrice!;
-        if (!stopPastLiquidation(entry, stop)) {
+        const mult = momentumMultiplier(hist, i, side);
+        if (!stopPastLiquidation(entry, stop) && mult >= minMult) {
           // First stage = collateral + PROFIT_SHARE_AT_PARTIAL_PCT of the profit at the first target
           const recovery = perNotional + (config.risk.profitShareAtPartialPct / 100) * Math.max(0, (side * (pink - entry)) / entry);
           let first = Math.min(1, (recovery * entry) / pink);
           if (1 - first <= 0.01) first = 1; // too little left to ride: all out at the first target
           pos = {
             side, entry, stop, pink, orange, first, remaining: 1, realized: 0, entryIndex: i + 1,
-            mult: momentumMultiplier(hist, i, side),
+            mult,
             sim: {
               market, side: side === 1 ? "bid" : "ask", size: 1, originalSize: 1, entryPrice: entry,
               collateralUsd: perNotional, stopLossPrice: stop, partialTaken: false, strategy: "divergence", openedAt: 0,
@@ -217,10 +219,21 @@ function simulateDivergence(market: string, c: Candle[], hist: number[]): BtTrad
   return trades;
 }
 
-/** All trades one strategy would have taken on one market's finished candles. */
-export function backtestMarket(market: string, closed: Candle[], strategy: BtStrategy): BtTrade[] {
+/** Momentum filters: skip a trade whose momentum size would be below this. */
+export const SKIP_AGAINST = 0.5 + 1e-9; // MACD histogram not on the trade's side
+export const SKIP_WEAK_HALF = 0.75; // weaker than half of the last 200 candles
+
+/**
+ * All trades one strategy would have taken on one market's finished candles.
+ * minMult > 0 skips entries with weaker momentum -- simulated, not just
+ * filtered afterwards, so a skipped trade leaves the market free for the
+ * next signal, as it would live.
+ */
+export function backtestMarket(market: string, closed: Candle[], strategy: BtStrategy, minMult = 0): BtTrade[] {
   const hist = macdHistogram(closed);
-  return strategy === "divergence" ? simulateDivergence(market, closed, hist) : simulateTrend(market, strategy, closed, hist);
+  return strategy === "divergence"
+    ? simulateDivergence(market, closed, hist, minMult)
+    : simulateTrend(market, strategy, closed, hist, minMult);
 }
 
 export interface BtSummary {

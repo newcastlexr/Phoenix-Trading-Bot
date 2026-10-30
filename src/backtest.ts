@@ -1,8 +1,9 @@
 // Backtest: replays the bot's strategies over real Phoenix candles and
 // compares normal sizing with MACD-momentum sizing ("scale down only":
 // 50-100% of normal size, depending on how strong momentum is in the
-// trade's direction). Reads market data only -- never touches the wallet
-// and never places an order.
+// trade's direction) and with skipping weak-momentum trades altogether.
+// Reads market data only -- never touches the wallet and never places an
+// order.
 //
 // Run in the Render Shell:   node dist/backtest.js
 // Options (any order):       a number = candles per market (default 1000),
@@ -16,7 +17,16 @@
 import { VulcanClient } from "./execution/vulcanClient.js";
 import { closedCandles } from "./indicators/supertrend.js";
 import { config } from "./config.js";
-import { backtestMarket, summarize, marginPerNotional, type BtStrategy, type BtTrade, type BtSummary } from "./backtestEngine.js";
+import {
+  backtestMarket,
+  summarize,
+  marginPerNotional,
+  SKIP_AGAINST,
+  SKIP_WEAK_HALF,
+  type BtStrategy,
+  type BtTrade,
+  type BtSummary,
+} from "./backtestEngine.js";
 import type { Candle } from "./types.js";
 
 const money = (x: number) => `${x < 0 ? "-" : "+"}$${Math.abs(x).toFixed(2)}`;
@@ -112,6 +122,22 @@ async function main() {
     out.push(`  Strong-momentum trades (75%+ size): ${s.strong.n}, average ${money(s.strong.avgUsd)} each`);
     out.push(`  Weak-momentum trades (under 75%):   ${s.weak.n}, average ${money(s.weak.avgUsd)} each`);
     out.push(`  -> ${verdict(s)}`);
+    // Skipping instead of shrinking: re-run with weak-momentum entries skipped
+    // (a skipped trade frees the market for the next signal, as it would live).
+    const skip = (minMult: number) =>
+      summarize(data.flatMap(({ market, candles }) => backtestMarket(market, candles, strategy, minMult)), marginUsd);
+    const against = skip(SKIP_AGAINST);
+    const half = skip(SKIP_WEAK_HALF);
+    const line = (label: string, x: BtSummary) =>
+      `  ${label} ${x.trades} trades, ${x.trades ? Math.round((100 * x.wins) / x.trades) : 0}% won, ${money(x.normalUsd)}   worst drop ${money(x.normalWorstDropUsd)}`;
+    out.push(line("Skip if momentum is AGAINST the trade:", against));
+    out.push(line("Skip the weaker half too (under 75%): ", half));
+    const best = [
+      { name: "taking every trade", usd: s.normalUsd },
+      { name: "skipping trades with momentum against them", usd: against.normalUsd },
+      { name: "skipping the weaker half", usd: half.normalUsd },
+    ].sort((a, b) => b.usd - a.usd)[0];
+    out.push(`  -> at full size, most profit came from ${best.name} (${money(best.usd)})`);
     out.push(`  Exits: ${Object.entries(s.exits).map(([k, v]) => `${v} ${k}`).join(", ")}`);
     out.push(`  By market: ${perMarket.join(", ")}`);
   }

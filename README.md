@@ -53,8 +53,9 @@ npx tsx src/smoketest.ts
 `src/backtest.ts` replays the strategies over real Phoenix candles (market
 data only -- no wallet, no orders) and compares normal sizing with MACD
 momentum sizing (50-100% of normal size, by how strong the MACD histogram
-is in the trade's direction, ranked against its last 200 candles). On
-Render, in the Shell:
+is in the trade's direction, ranked against its last 200 candles), and
+with skipping weak-momentum trades altogether (momentum against the trade,
+or weaker than half the last 200 candles). On Render, in the Shell:
 ```bash
 node dist/backtest.js                 # MARKETS, last 1000 candles each
 node dist/backtest.js 2000 SOL BTC    # a candle count and/or markets
