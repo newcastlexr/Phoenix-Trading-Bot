@@ -6,17 +6,19 @@
 // order.
 //
 // Run in the Render Shell:   node dist/backtest.js
-// Options (any order):       a number = candles per market (default 1000),
+// Options (any order):       a number = candles per market (default 2000;
+//                            falls back to 1000, then 500, if Phoenix refuses),
 //                            market symbols = which markets (default MARKETS)
 //   e.g.  node dist/backtest.js 2000 SOL BTC
 // Uses the service's current settings (CANDLE_INTERVAL, UTBOT_*, SUPERTREND_*,
 // FIB_*, RSI_*, MAX_LEVERAGE, ...). Override one for a run by putting it in
 // front:  CANDLE_INTERVAL=4h node dist/backtest.js
-// BACKTEST_STRATEGIES (default utbot,supertrend,divergence) picks strategies;
+// BACKTEST_STRATEGIES (default utbot,supertrend,divergence,mrc) picks strategies;
 // BACKTEST_MARGIN_USD (default 10) is the money each trade uses.
 import { VulcanClient } from "./execution/vulcanClient.js";
 import { closedCandles } from "./indicators/supertrend.js";
 import { config } from "./config.js";
+import { mrcLabel } from "./strategy.js";
 import {
   backtestMarket,
   summarize,
@@ -43,6 +45,9 @@ function settingsLabel(s: BtStrategy): string {
     return b === sell ? `${b}, safety stop ${c.utbotStopAtr} ATR` : `buy copy ${b} / sell copy ${sell}, safety stop ${c.utbotStopAtr} ATR`;
   }
   if (s === "supertrend") return `ATR ${c.supertrendAtrLength} x ${c.supertrendMultiplier}, safety stop ${c.supertrendStopAtr} ATR`;
+  if (s === "mrc") {
+    return `${mrcLabel()}; enter at the outer lines, take profit at the inner lines, stop ${c.mrc.stopPct}%; needs ${2 * c.mrc.length} candles of warm-up`;
+  }
   return `RSI ${c.rsiOversoldThreshold}/${c.rsiOverboughtThreshold}, stop ${config.risk.stopLossPct}%, Fib ${c.fibAnchorMode}`;
 }
 
@@ -57,13 +62,13 @@ function verdict(s: BtSummary): string {
 
 async function main() {
   const args = process.argv.slice(2);
-  const limit = Number(args.find((a) => /^\d+$/.test(a)) ?? 1000);
+  const limit = Number(args.find((a) => /^\d+$/.test(a)) ?? 2000);
   const argMarkets = args.filter((a) => !/^\d+$/.test(a)).map((a) => a.toUpperCase());
   const markets = argMarkets.length ? argMarkets : config.markets;
-  const strategies = (process.env.BACKTEST_STRATEGIES || "utbot,supertrend,divergence")
+  const strategies = (process.env.BACKTEST_STRATEGIES || "utbot,supertrend,divergence,mrc")
     .split(",")
     .map((s) => s.trim().toLowerCase())
-    .filter((s): s is BtStrategy => s === "utbot" || s === "supertrend" || s === "divergence");
+    .filter((s): s is BtStrategy => s === "utbot" || s === "supertrend" || s === "divergence" || s === "mrc");
   const marginRaw = Number(process.env.BACKTEST_MARGIN_USD);
   const marginUsd = Number.isFinite(marginRaw) && marginRaw > 0 ? marginRaw : 10;
   const notional = marginUsd / marginPerNotional();
@@ -73,7 +78,19 @@ async function main() {
   const problems: string[] = [];
   for (const market of markets) {
     try {
-      const closed = closedCandles(await vulcan.getRecentCandles(market, limit), config.candleInterval);
+      // Phoenix's maximum per request isn't documented: step down if it refuses.
+      let raw: Candle[] | null = null;
+      let lastErr: unknown;
+      for (const n of [limit, 1000, 500].filter((n, k, all) => n <= limit && all.indexOf(n) === k)) {
+        try {
+          raw = await vulcan.getRecentCandles(market, n);
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!raw) throw lastErr;
+      const closed = closedCandles(raw, config.candleInterval);
       if (closed.length < 100) problems.push(`${market}: only ${closed.length} candles, skipped`);
       else data.push({ market, candles: closed });
     } catch (err) {

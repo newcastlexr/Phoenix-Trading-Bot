@@ -57,7 +57,7 @@ is in the trade's direction, ranked against its last 200 candles), and
 with skipping weak-momentum trades altogether (momentum against the trade,
 or weaker than half the last 200 candles). On Render, in the Shell:
 ```bash
-node dist/backtest.js                 # MARKETS, last 1000 candles each
+node dist/backtest.js                 # MARKETS, last 2000 candles each (or 1000/500 if Phoenix refuses)
 node dist/backtest.js 2000 SOL BTC    # a candle count and/or markets
 CANDLE_INTERVAL=4h node dist/backtest.js   # try a setting without changing the bot
 ```
@@ -68,8 +68,13 @@ checked inside each candle, filled at the open on a gap, and assumed to
 hit first when a candle touched both a stop and a target; trend
 strategies exit and reverse on the opposite signal; divergence takes both
 Fib stages (maker fee) and the early exit on an opposite divergence.
-Funding isn't replayed. `BACKTEST_STRATEGIES` (default
-`utbot,supertrend,divergence`) and `BACKTEST_MARGIN_USD` (default 10, the
+MRC enters on a touch of the outer line during the candle after the
+lines were drawn (at the line, or the open on a gap), takes profit at the
+inner line (maker fee), and on the entry candle itself counts a stop if the
+candle reached it and a take-profit only if it closed past the target --
+cross-checked trade-for-trade against the live entry rule. Funding isn't
+replayed. `BACKTEST_STRATEGIES` (default
+`utbot,supertrend,divergence,mrc`) and `BACKTEST_MARGIN_USD` (default 10, the
 money each trade uses) adjust the run.
 
 With `DISCORD_WEBHOOK_URL` set, the bot also runs the backtest once by
@@ -113,6 +118,7 @@ SDK calls:**
 - **Entry timing: a market order fires the moment RSI divergence is detected** -- not gated on price having retraced into the 0.382-0.618 Fib zone first. Fibonacci levels are used purely to locate where to take profit (see the two-stage take-profit below), on the premise that price tends to react at those levels (support/resistance-style) regardless of exactly where entry happened, the same way it often reacts at a moving average. The Fib is placed per `FIB_ANCHOR_MODE`. **retest** (default) mirrors ChartPrime's "Fibonacci Sequence Swing" TradingView indicator: the swing runs from the last `FIB_SWING_DEPTH`-candle high (default 150) down to the lowest low since (mirrored for shorts); the 0 is that low, the bottom of the structure; the 1 is whichever of the swing's Fibonacci-sequence levels (steps 0, 1, 2, 3, 5, 8, 13 of 21) the most candles have crossed -- the indicator's thickest line. Those levels sit 38-100% of the swing above the 0, so the range is never a tiny wiggle. **peak**: 0 at the lowest low within `FIB_LOOKBACK_CANDLES`, 1 at the most recent swing high before it. Either way, targets at the 1.382 and 2.272 extensions beyond the 1. As a backstop, the bot won't enter if either target isn't beyond the entry price.
 - **Supertrend strategy** (`STRATEGY=supertrend`, or `both` alongside divergence): trades every Supertrend flip -- long on a flip to green, short on a flip to red -- acting only on finished candles (vulcan returns the forming candle too, and Supertrend can flip and flip back inside a candle; TradingView confirms at the close). The exit is the flip back -- a finished candle closing through the line -- and the opposite trade opens on the next cycle; there's no take-profit. The Phoenix stop order sits `SUPERTREND_STOP_ATR` (default 1) ATR past the line as a safety net: a stop exactly on the line would fire on any wick through it before the candle could close. Each flip is traded once. The indicator (`src/indicators/supertrend.ts`) is a line-for-line port of TradingView's `ta.supertrend` (RMA ATR, `SUPERTREND_ATR_LENGTH` 10, `SUPERTREND_MULTIPLIER` 3), checked value-for-value against a transliteration of the Pine source on 6,000 random candles.
 - **UT Bot strategy** (`STRATEGY=utbot`, or in a list like `supertrend,utbot`): "UT Bot Alerts" ported line for line (`src/indicators/utbot.ts`) -- ATR trailing stop at Key Value x ATR, Buy/Sell when the close (or Heikin Ashi close) crosses it -- checked signal-for-signal against a transliteration of the Pine v4 script, Heikin Ashi on and off. Runs as two copies: the BUY copy's Buy opens a long and closes a short, the SELL copy's Sell opens a short and closes a long (`UTBOT_BUY_*` / `UTBOT_SELL_*`, each falling back to `UTBOT_*`). Exits trigger on the other copy's first signal after entry, not its current state, so a slow copy that has sat on "sell" for days doesn't close a fresh long. Finished candles only; safety stop `UTBOT_STOP_ATR` past the trailing line; the bot loads at least the slowest ATR period + 100 candles.
+- **Mean Reversion Channel strategy** (`STRATEGY=mrc`, or in a list): "Mean Reversion Channel - MRI Variant" (fareidzulkifli) ported line for line (`src/indicators/mrc.ts`) and checked value-for-value against a separate transliteration of the Pine v4 script -- all 8 filter types, 576,000 values, zero difference. The owner's rules: the moment the live price touches the lower outer (white) line S2, go long; the upper one R2, short. Take profit at the inner line on the same side (S1 / R1) with a single Phoenix take-profit order for the whole position; fixed stop `MRC_STOP_PCT` (default 5%) from entry; no other exit. The lines come from the last finished candle (with 200-candle smoothing they barely move within a candle). One trade per touch: the last finished candle must have closed back inside the line, so after a stop-out with price still past the line the bot waits instead of re-entering every minute. Defaults match the owner's chart (`MRC_SOURCE=hl2`, SuperSmoother, 200, inner 1, outer 2.5 -- the script's own defaults are hlc3 and 2.415). The smoothing needs about twice its length in candles to match TradingView to 0.01%, so the bot loads 2 x `MRC_LENGTH` + 100 and holds until it has 2 x `MRC_LENGTH`.
 - **Divergence confluence filter**: a divergence only triggers a trade if the *earlier* of its two compared pivots was a genuine RSI extreme -- below `RSI_OVERSOLD_THRESHOLD` (default 30) for a bullish setup, above `RSI_OVERBOUGHT_THRESHOLD` (default 70) for a bearish one. The *later* (confirming) pivot's RSI is checked against the earlier one, not against this threshold -- by definition of divergence it's already moved off the extreme (higher than the earlier low for bullish, lower than the earlier high for bearish), so requiring it to still be past 30/70 would reject exactly the signals this is meant to confirm.
 - Position sizing from risk % + stop distance, with concurrency/exposure/leverage caps enforced. The per-market and total exposure caps are measured in **margin (your own money)**, not leveraged position value: at `MAX_LEVERAGE` 3, a 21% per-market cap means $21 of margin on a $100 account, a $63 position. Trades too small to matter (`MIN_TRADE_USD`, default $5) are skipped
 - The -90% rolling-24h drawdown circuit breaker (flattens positions, halts new entries, requires manual `reset()`)
@@ -144,6 +150,7 @@ src/
     rsi.ts                Wilder's RSI
     fibonacci.ts           retracement level calc + zone checks
     divergence.ts           pivot detection, divergence, Fib anchors
+    supertrend.ts / utbot.ts / mrc.ts / macd.ts   the other strategies' indicators
   risk/
     riskManager.ts         position sizing, exposure + leverage caps
     circuitBreaker.ts       rolling drawdown halt

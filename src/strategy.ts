@@ -3,6 +3,7 @@ import { findDivergence, findFibSwing } from "./indicators/divergence.js";
 import { findRetestFib } from "./indicators/retestFib.js";
 import { closedCandles, computeSupertrend, intervalSeconds, latestFlip } from "./indicators/supertrend.js";
 import { computeUtBot } from "./indicators/utbot.js";
+import { computeMrc, type MrcPoint } from "./indicators/mrc.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
 import { config } from "./config.js";
@@ -313,4 +314,67 @@ export function utbotExitReason(pos: OpenPosition, candles: Candle[]): string | 
     }
   }
   return null;
+}
+
+/** The channel on finished candles, with the bot's MRC settings. */
+export function mrcChannel(closed: Candle[]): MrcPoint[] {
+  const m = config.strategy.mrc;
+  return computeMrc(closed, { length: m.length, innerMult: m.innerMult, outerMult: m.outerMult, filter: m.filter, source: m.source });
+}
+
+/** "hl2, SuperSmoother 200, inner 1, outer 2.5" -- for messages. */
+export function mrcLabel(): string {
+  const m = config.strategy.mrc;
+  return `${m.source}, ${m.filter} ${m.length}, inner ${m.innerMult}, outer ${m.outerMult}`;
+}
+
+/**
+ * Mean Reversion Channel entry (owner's rules): the moment price touches
+ * the lower outer (white) line S2, go long; the upper one R2, go short.
+ * Take profit at the inner line on the same side (S1 for a long, R1 for a
+ * short); stop MRC_STOP_PCT from entry. The lines come from the last
+ * FINISHED candle -- with 200-candle smoothing they barely move within a
+ * candle -- and the live price is checked against them every cycle.
+ *
+ * One trade per touch: the last finished candle must have closed back
+ * inside the line (above S2 for a long), so after a stop-out with price
+ * still beyond the line, the bot waits for a candle to close back inside
+ * before trying again instead of re-entering every minute.
+ */
+export function evaluateMrcEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
+  const m = config.strategy.mrc;
+  const closed = closedCandles(candles, config.candleInterval);
+  const need = 2 * m.length;
+  if (closed.length < need) {
+    return { market, action: "hold", reason: `MRC needs ${need}+ finished ${config.candleInterval} candles to match TradingView; Phoenix returned ${closed.length}` };
+  }
+  const ch = mrcChannel(closed).at(-1)!;
+  const lastClose = closed[closed.length - 1].close;
+  if (!(ch.range > 0)) return { market, action: "hold", reason: "MRC channel not available" };
+
+  const long = currentPrice <= ch.s2;
+  const short = currentPrice >= ch.r2;
+  if (!long && !short) {
+    return { market, action: "hold", reason: `MRC: price ${px(currentPrice)} is between the outer lines (${px(ch.s2)} - ${px(ch.r2)})` };
+  }
+  if (long ? lastClose <= ch.s2 : lastClose >= ch.r2) {
+    return {
+      market,
+      action: "hold",
+      reason: `MRC: price is past the ${long ? "lower" : "upper"} outer line (${px(long ? ch.s2 : ch.r2)}), but the last finished candle closed past it too -- waiting for a candle to close back inside before trading it again`,
+    };
+  }
+  const target = long ? ch.s1 : ch.r1;
+  const stop = long ? currentPrice * (1 - m.stopPct / 100) : currentPrice * (1 + m.stopPct / 100);
+  return {
+    market,
+    action: long ? "enter_long" : "enter_short",
+    strategy: "mrc",
+    signalTime: closed[closed.length - 1].time,
+    reason: `MRC (${config.candleInterval}, ${mrcLabel()}): price ${px(currentPrice)} touched the ${long ? "lower" : "upper"} outer line ${px(long ? ch.s2 : ch.r2)} (mean ${px(ch.mean)}). Take profit at the inner line ${px(target)}; stop ${m.stopPct}% from entry at ${px(stop)}`,
+    stopLossPrice: stop,
+    // One target: both take-profit stages at the same price = a single full exit.
+    partialTakeProfitPrice: target,
+    finalTakeProfitPrice: target,
+  };
 }

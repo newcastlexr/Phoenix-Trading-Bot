@@ -8,6 +8,8 @@ import type { Side } from "./types.js";
  * Stage 1 (first target): sell enough to recover the collateral committed
  * plus PROFIT_SHARE_AT_PARTIAL_PCT of the profit earned by then -- the
  * owner's rule. Stage 2 (second target): the rest.
+ * When both targets are the same price (the Mean Reversion Channel's one
+ * target), the whole position exits there.
  *
  * Only levels still ahead of the current price can be placed (a long's
  * take-profit must sit above the price). For positions adopted after the
@@ -41,6 +43,10 @@ export function planTakeProfits(p: {
 
   if (!ahead(p.finalPrice)) {
     return { kind: "close_now", note: "both take-profit targets are already behind the current price" };
+  }
+  // One target (Mean Reversion Channel): both stages at the same price.
+  if (p.partialPrice === p.finalPrice) {
+    return { kind: "ladder", levels: [{ price: p.finalPrice }], note: "single target -- exits in full" };
   }
   if (p.partialTaken || !ahead(p.partialPrice)) {
     return {

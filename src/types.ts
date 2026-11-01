@@ -85,7 +85,7 @@ export interface TradeDecision {
   signalTime?: number;
 }
 
-export type TradeStrategy = "divergence" | "supertrend" | "utbot";
+export type TradeStrategy = "divergence" | "supertrend" | "utbot" | "mrc";
 
 /** Trend-following strategies: no take-profit, exit on the opposite signal. */
 export function isTrendStrategy(s: TradeStrategy | undefined): boolean {

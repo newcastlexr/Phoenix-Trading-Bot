@@ -3,7 +3,7 @@ import { config, candlesNeeded } from "./config.js";
 import { computeUtBot } from "./indicators/utbot.js";
 import { computeSupertrend } from "./indicators/supertrend.js";
 import { macdHistogram, momentumMultiplier } from "./indicators/macd.js";
-import { evaluateEntry, reevaluatePosition } from "./strategy.js";
+import { evaluateEntry, mrcChannel, reevaluatePosition } from "./strategy.js";
 
 /**
  * Replays the bot's strategies over FINISHED candles, the way the live bot
@@ -23,7 +23,7 @@ import { evaluateEntry, reevaluatePosition } from "./strategy.js";
  * Each trade also carries its MACD momentum size (0.5-1.0x) so normal and
  * momentum sizing can be compared on exactly the same trades.
  */
-export type BtStrategy = "utbot" | "supertrend" | "divergence";
+export type BtStrategy = "utbot" | "supertrend" | "divergence" | "mrc";
 
 export interface BtTrade {
   market: string;
@@ -219,6 +219,71 @@ function simulateDivergence(market: string, c: Candle[], hist: number[], minMult
   return trades;
 }
 
+/**
+ * Mean Reversion Channel, as the live bot trades it: the lines come from
+ * the last finished candle; during the next candle, a touch of the lower
+ * outer line S2 opens a long (at S2, or at the open if the candle opened
+ * past it), a touch of R2 a short -- only if the last finished candle
+ * closed back inside that line. Take profit at the inner line on the same
+ * side (S1 / R1, limit order: maker fee), stop MRC_STOP_PCT from entry.
+ * On the entry candle itself: stopped out if the candle reached the stop
+ * (worst case), took profit if it CLOSED past the target (the touch came
+ * first, so price crossed the target after it). No new trade on the
+ * candle a trade closed on.
+ */
+function simulateMrc(market: string, c: Candle[], hist: number[], minMult: number): BtTrade[] {
+  const ch = mrcChannel(c);
+  const m = config.strategy.mrc;
+  const taker = takerFee();
+  const maker = makerFee();
+  const trades: BtTrade[] = [];
+  let pos: { side: 1 | -1; entry: number; stop: number; tp: number; entryIndex: number; mult: number } | null = null;
+  let lastExit = -1;
+  const close = (price: number, i: number, exit: BtTrade["exit"], feeOut: number) => {
+    const p = pos!;
+    trades.push({
+      market, side: p.side, entryTime: c[p.entryIndex].time, exitTime: c[i].time,
+      ret: (p.side * (price - p.entry)) / p.entry - taker - feeOut, mult: p.mult, exit,
+    });
+    pos = null;
+    lastExit = i;
+  };
+
+  for (let i = Math.max(1, 2 * m.length); i < c.length; i++) {
+    const k = c[i];
+    if (pos) {
+      const p = pos;
+      const long = p.side === 1;
+      if (long ? k.low <= p.stop : k.high >= p.stop) {
+        const gapped = long ? k.open <= p.stop : k.open >= p.stop;
+        close(gapped ? k.open : p.stop, i, "stop", taker);
+      } else if (long ? k.high >= p.tp : k.low <= p.tp) {
+        const gapped = long ? k.open >= p.tp : k.open <= p.tp; // a limit fills at the better open
+        close(gapped ? k.open : p.tp, i, "take-profit", maker);
+      }
+      continue;
+    }
+    if (i === lastExit) continue;
+    const ln = ch[i - 1];
+    if (!(ln.range > 0)) continue;
+    const prevClose = c[i - 1].close;
+    const longTouch = prevClose > ln.s2 && k.low <= ln.s2;
+    const shortTouch = prevClose < ln.r2 && k.high >= ln.r2;
+    if (longTouch === shortTouch) continue; // none, or both in one candle (order unknown)
+    const side: 1 | -1 = longTouch ? 1 : -1;
+    const entry = side === 1 ? Math.min(k.open, ln.s2) : Math.max(k.open, ln.r2);
+    const stop = entry * (1 - (side * m.stopPct) / 100);
+    const mult = momentumMultiplier(hist, i - 1, side);
+    if (stopPastLiquidation(entry, stop) || mult < minMult) continue;
+    pos = { side, entry, stop, tp: side === 1 ? ln.s1 : ln.r1, entryIndex: i, mult };
+    // The entry candle: the touch came first, then the rest of the candle.
+    if (side === 1 ? k.low <= stop : k.high >= stop) close(stop, i, "stop", taker);
+    else if (side === 1 ? k.close >= pos.tp : k.close <= pos.tp) close(pos.tp, i, "take-profit", maker);
+  }
+  if (pos) close(c[c.length - 1].close, c.length - 1, "still open", 0);
+  return trades;
+}
+
 /** Momentum filters: skip a trade whose momentum size would be below this. */
 export const SKIP_AGAINST = 0.5 + 1e-9; // MACD histogram not on the trade's side
 export const SKIP_WEAK_HALF = 0.75; // weaker than half of the last 200 candles
@@ -231,6 +296,7 @@ export const SKIP_WEAK_HALF = 0.75; // weaker than half of the last 200 candles
  */
 export function backtestMarket(market: string, closed: Candle[], strategy: BtStrategy, minMult = 0): BtTrade[] {
   const hist = macdHistogram(closed);
+  if (strategy === "mrc") return simulateMrc(market, closed, hist, minMult);
   return strategy === "divergence"
     ? simulateDivergence(market, closed, hist, minMult)
     : simulateTrend(market, strategy, closed, hist, minMult);

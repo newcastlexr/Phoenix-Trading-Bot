@@ -6,6 +6,7 @@ import { CircuitBreaker } from "./risk/circuitBreaker.js";
 import { marginForNotional, sizePosition } from "./risk/riskManager.js";
 import {
   evaluateEntry,
+  evaluateMrcEntry,
   evaluateSupertrendEntry,
   evaluateUtBotEntry,
   reevaluatePosition,
@@ -160,6 +161,11 @@ async function runCycleInner(vulcan: VulcanClient) {
     if (config.mode === "paper" && !pos.partialTaken && pos.partialTakeProfitPrice !== undefined) {
       const hitPartial =
         pos.side === "bid" ? currentPrice >= pos.partialTakeProfitPrice : currentPrice <= pos.partialTakeProfitPrice;
+      // One target (Mean Reversion Channel): the whole position exits there.
+      if (hitPartial && pos.partialTakeProfitPrice === pos.finalTakeProfitPrice) {
+        await flattenPosition(vulcan, pos, `take-profit hit at ${currentPrice}`);
+        continue;
+      }
       if (hitPartial) {
         const profitUsd =
           pos.side === "bid"
@@ -205,6 +211,8 @@ async function runCycleInner(vulcan: VulcanClient) {
       }
     }
 
+    // Mean Reversion Channel trades exit only at their take-profit or stop.
+    if (pos.strategy === "mrc") continue;
     const candles = await vulcan.getRecentCandles(pos.market);
     if (isTrendStrategy(pos.strategy)) {
       const flipReason = pos.strategy === "utbot" ? utbotExitReason(pos, candles) : supertrendExitReason(pos, candles);
@@ -261,9 +269,12 @@ async function runCycleInner(vulcan: VulcanClient) {
             ? evaluateSupertrendEntry(market, candles, currentPrice)
             : strat === "utbot"
               ? evaluateUtBotEntry(market, candles, currentPrice)
-              : evaluateEntry(market, candles, currentPrice);
+              : strat === "mrc"
+                ? evaluateMrcEntry(market, candles, currentPrice)
+                : evaluateEntry(market, candles, currentPrice);
         if (d.action !== "hold" && d.signalTime !== undefined && signalActed.get(`${strat}:${market}`) === d.signalTime) {
-          d = { market, action: "hold", reason: `Already traded this ${strat === "utbot" ? "UT Bot signal" : "Supertrend flip"}` };
+          const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : "Supertrend flip";
+          d = { market, action: "hold", reason: `Already traded this ${what}` };
         }
         if (d.action !== "hold") {
           decision = d;
@@ -316,7 +327,9 @@ async function runCycleInner(vulcan: VulcanClient) {
         `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${marginForNotional(sizing.sizeUsd!).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
           isTrendStrategy(decision.strategy)
             ? `safety stop $${+decision.stopLossPrice!.toPrecision(6)} (${decision.strategy === "utbot" ? `${config.strategy.utbotStopAtr} ATR past the UT Bot trailing stop` : `${config.strategy.supertrendStopAtr} ATR past the Supertrend line`}), no take-profit -- exits on the opposite signal`
-            : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`
+            : decision.strategy === "mrc"
+              ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.mrc.stopPct}% from entry), take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (inner line)`
+              : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`
         }\n${decision.reason}`
       );
 

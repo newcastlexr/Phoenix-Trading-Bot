@@ -61,13 +61,9 @@ export const config = {
   displayTimezone: strEnv("DISPLAY_TIMEZONE", "America/New_York"),
 
   strategy: {
-    // Which entry strategy runs: "divergence" (RSI divergence + Fib
-    // take-profits), "supertrend" (trade every Supertrend flip), or "both"
-    // (a market with no position takes whichever signals first; divergence
-    // is checked first).
     // Which entry strategies run, checked in this order for a market with no
-    // position: comma-separated from divergence, supertrend, utbot (e.g.
-    // "utbot" or "supertrend,utbot"). "both" = divergence,supertrend.
+    // position: comma-separated from divergence, supertrend, utbot, mrc (e.g.
+    // "utbot" or "supertrend,mrc"). "both" = divergence,supertrend.
     strategies: parseStrategies(strEnv("STRATEGY", "divergence")),
     // Supertrend inputs (TradingView defaults: ATR length 10, multiplier 3).
     supertrendAtrLength: numEnv("SUPERTREND_ATR_LENGTH", 10),
@@ -106,6 +102,23 @@ export const config = {
     // "retest" mode: candles a high/low must top to start a swing (the
     // indicator's ZigZag Depth). Needs CANDLE_LOOKBACK >= this to see it all.
     fibSwingDepth: numEnv("FIB_SWING_DEPTH", 150),
+    // Mean Reversion Channel (fareidzulkifli). Defaults = the owner's chart
+    // settings (the script's own defaults are hlc3 and outer 2.415).
+    // Long when price touches the lower outer (white) line S2, short at the
+    // upper one R2; take profit at the inner line on the same side (S1 /
+    // R1); fixed stop MRC_STOP_PCT from entry.
+    mrc: {
+      source: oneOf(strEnv("MRC_SOURCE", "hl2").toLowerCase(), ["open", "high", "low", "close", "hl2", "hlc3", "ohlc4"] as const, "hl2"),
+      filter: oneOf(
+        strEnv("MRC_FILTER", "SuperSmoother"),
+        ["SuperSmoother", "Ehlers EMA", "Gaussian", "Butterworth", "BandStop", "SMA", "EMA", "RMA"] as const,
+        "SuperSmoother"
+      ),
+      length: numEnv("MRC_LENGTH", 200),
+      innerMult: numEnv("MRC_INNER_MULT", 1),
+      outerMult: numEnv("MRC_OUTER_MULT", 2.5),
+      stopPct: numEnv("MRC_STOP_PCT", 5),
+    },
   },
 
   // Isolated margin caps a position's risk to its own posted collateral
@@ -183,8 +196,13 @@ if (config.mode === "live" && !config.walletName) {
   );
 }
 
-function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot"> {
-  const known = ["divergence", "supertrend", "utbot"] as const;
+function oneOf<T extends string>(value: string, allowed: readonly T[], fallback: T): T {
+  // Case-insensitive, so "supersmoother" or "HL2" in Render still match.
+  return allowed.find((a) => a.toLowerCase() === value.toLowerCase()) ?? fallback;
+}
+
+function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc"> {
+  const known = ["divergence", "supertrend", "utbot", "mrc"] as const;
   const list = raw
     .toLowerCase()
     .split(",")
@@ -197,13 +215,16 @@ function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbo
 /**
  * Candles to load per market: CANDLE_LOOKBACK, or more if a strategy's ATR
  * needs it (UT Bot with ATR Period 300 needs 300+ finished candles before
- * its first value) -- plus 100 to let the ATR settle and leave history.
+ * its first value) -- plus 100 to let the ATR settle and leave history --
+ * or 2x the Mean Reversion Channel's length + 100.
  */
 export function candlesNeeded(): number {
   const s = config.strategy;
   let n = config.candleLookback;
   if (s.strategies.includes("utbot")) n = Math.max(n, s.utbotBuy.atrPeriod + 100, s.utbotSell.atrPeriod + 100);
   if (s.strategies.includes("supertrend")) n = Math.max(n, s.supertrendAtrLength + 100);
+  // The channel's smoothing needs ~2x its length to match TradingView's to 0.01%.
+  if (s.strategies.includes("mrc")) n = Math.max(n, 2 * s.mrc.length + 100);
   return Math.ceil(n);
 }
 
