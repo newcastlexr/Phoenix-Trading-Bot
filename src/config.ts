@@ -134,6 +134,15 @@ export const config = {
       tfMultiple: numEnv("VSTOP_TF_MULTIPLE", 3),
       timeframe: strEnv("VSTOP_TIMEFRAME", ""),
     },
+    // Momentum filter (MACD 12/26/9): listed strategies skip entries whose
+    // MACD momentum is weak -- the backtest's "skip" lines, live. Level
+    // "half" (default) skips momentum weaker than half of the last 200
+    // candles or against the trade; "against" only skips momentum against it.
+    // MOMENTUM_SKIP: "all", a list like "mrc", or empty/off (default).
+    momentum: {
+      skip: parseFilterStrategies(strEnv("MOMENTUM_SKIP", "")),
+      level: strEnv("MOMENTUM_SKIP_LEVEL", "half").toLowerCase() === "against" ? ("against" as const) : ("half" as const),
+    },
   },
 
   // Isolated margin caps a position's risk to its own posted collateral

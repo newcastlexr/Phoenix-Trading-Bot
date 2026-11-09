@@ -15,6 +15,7 @@
 // front:  CANDLE_INTERVAL=4h node dist/backtest.js
 // BACKTEST_STRATEGIES (default utbot,supertrend,divergence,mrc) picks strategies;
 // BACKTEST_MARGIN_USD (default 10) is the money each trade uses.
+// --summary prints two lines per strategy (used to compare candle sizes).
 import { VulcanClient } from "./execution/vulcanClient.js";
 import { closedCandles, intervalSeconds as intervalSecondsOf } from "./indicators/supertrend.js";
 import { config } from "./config.js";
@@ -65,7 +66,8 @@ function verdict(s: BtSummary): string {
 async function main() {
   const args = process.argv.slice(2);
   const limit = Number(args.find((a) => /^\d+$/.test(a)) ?? 2000);
-  const argMarkets = args.filter((a) => !/^\d+$/.test(a)).map((a) => a.toUpperCase());
+  const summaryMode = args.includes("--summary"); // two lines per strategy, for comparing candle sizes
+  const argMarkets = args.filter((a) => !/^\d+$/.test(a) && !a.startsWith("--")).map((a) => a.toUpperCase());
   const markets = argMarkets.length ? argMarkets : config.markets;
   const strategies = (process.env.BACKTEST_STRATEGIES || "utbot,supertrend,divergence,mrc")
     .split(",")
@@ -107,9 +109,12 @@ async function main() {
   const counts = data.map((d) => d.candles.length);
   const from = Math.min(...data.map((d) => d.candles[0].time));
   const to = Math.max(...data.map((d) => d.candles[d.candles.length - 1].time));
+  // Show years when the stretch crosses one (4h candles reach back ~11 months).
+  const yr = (t: number) => new Date(t * 1000).getUTCFullYear();
+  const span = yr(from) === yr(to) ? `${day(from)} to ${day(to)}` : `${day(from)} ${yr(from)} to ${day(to)} ${yr(to)}`;
   const out: string[] = [];
   out.push(
-    `BACKTEST -- ${config.candleInterval} candles, ${day(from)} to ${day(to)} (${Math.min(...counts)}${
+    `BACKTEST -- ${config.candleInterval} candles, ${span} (${Math.min(...counts)}${
       Math.min(...counts) === Math.max(...counts) ? "" : `-${Math.max(...counts)}`
     } candles per market, ${data.length} markets)`
   );
@@ -117,6 +122,9 @@ async function main() {
     `Every trade = $${marginUsd} of your money at ${config.risk.maxLeverage}x ($${notional.toFixed(2)} position), fees included, worst case assumed when a candle touched both stop and target.`
   );
   for (const p of problems) out.push(`  note: ${p}`);
+  const sum: string[] = [
+    `${config.candleInterval} candles, ${span} (${Math.max(...counts)} candles per market, ${data.length} markets)`,
+  ];
 
   // Volatility Stop trend filter: its trend as of each candle's close, per market.
   const vstop = new Map<string, Array<boolean | null>>();
@@ -142,10 +150,13 @@ async function main() {
     const s = summarize(all, marginUsd);
     out.push("");
     out.push(`${strategy.toUpperCase()} (${settingsLabel(strategy)})`);
+    const label = strategy.toUpperCase().padEnd(11);
     if (s.trades === 0) {
       out.push("  no trades");
+      sum.push(`${label}no trades`);
       continue;
     }
+    const extras: string[] = [];
     out.push(`  ${s.trades} trades, ${s.wins} won (${Math.round((100 * s.wins) / s.trades)}%)`);
     out.push(`  Normal sizing:    ${money(s.normalUsd)}   worst drop ${money(s.normalWorstDropUsd)}`);
     out.push(
@@ -170,9 +181,26 @@ async function main() {
       { name: "skipping the weaker half", usd: half.normalUsd },
     ].sort((a, b) => b.usd - a.usd)[0];
     out.push(`  -> at full size, most profit came from ${best.name} (${money(best.usd)})`);
+    extras.push(`skip weak momentum ${money(half.normalUsd)}`);
+    // MRC: the same trades with different stop sizes.
+    if (strategy === "mrc") {
+      const mine = config.strategy.mrc.stopPct;
+      const sizes = [...new Set([2, 3, 4, 5, mine])].sort((a, b) => a - b);
+      const results = sizes.map((pct) => ({
+        pct,
+        s: summarize(data.flatMap(({ market, candles }) => backtestMarket(market, candles, "mrc", 0, () => true, { mrcStopPct: pct })), marginUsd),
+      }));
+      out.push(`  Stop size (every trade, no filters):`);
+      for (const { pct, s: r } of results) out.push(line(`  ${pct}% stop${pct === mine ? " (yours)" : ""}:`.padEnd(20), r));
+      const top = [...results].sort((a, b) => b.s.normalUsd - a.s.normalUsd)[0];
+      out.push(`  -> most profit with a ${top.pct}% stop (${money(top.s.normalUsd)})`);
+      extras.push(`best stop ${top.pct}% ${money(top.s.normalUsd)}`);
+    }
     // Trend filter, compared over the same stretch (once the filter has enough history).
-    if (vstopProblem) out.push(`  Trend filter, ${vstopLabel()}: ${vstopProblem}`);
-    else {
+    if (vstopProblem) {
+      out.push(`  Trend filter, ${vstopLabel()}: ${vstopProblem}`);
+      extras.push("trend filter: not enough history");
+    } else {
       const run = (useFilter: boolean) =>
         summarize(
           data
@@ -194,11 +222,14 @@ async function main() {
       out.push(
         `  -> the filter ${withF.normalUsd > without.normalUsd ? "HELPED" : "did NOT help"} (${money(withF.normalUsd - without.normalUsd)})${without.trades < 30 ? " (under 30 trades -- a hint, not proof)" : ""}`
       );
+      extras.push(`trend filter ${money(withF.normalUsd)} vs ${money(without.normalUsd)} without (from ${day(firstTime)})`);
     }
+    sum.push(`${label}${s.trades} trades, ${Math.round((100 * s.wins) / s.trades)}% won, ${money(s.normalUsd)} (worst drop ${money(s.normalWorstDropUsd)})`);
+    sum.push(`${" ".repeat(11)}${extras.join(" | ")}`);
     out.push(`  Exits: ${Object.entries(s.exits).map(([k, v]) => `${v} ${k}`).join(", ")}`);
     out.push(`  By market: ${perMarket.join(", ")}`);
   }
-  console.log(out.join("\n"));
+  console.log((summaryMode ? sum : out).join("\n"));
 }
 
 main().catch((err) => {

@@ -18,6 +18,7 @@ import { loadPositions, savePositions } from "./state/positionStore.js";
 import { notifyDiscord } from "./notify/discord.js";
 import { runBacktestOnceInBackground } from "./autoBacktest.js";
 import { vstopTrend } from "./vstopFilter.js";
+import { momentumCheck } from "./momentumFilter.js";
 import { isTrendStrategy, type OpenPosition, type TradeDecision } from "./types.js";
 
 // Loaded from positions-state.json if a previous run left anything open --
@@ -283,6 +284,13 @@ async function runCycleInner(vulcan: VulcanClient) {
         if (d.action !== "hold" && d.signalTime !== undefined && signalActed.get(`${strat}:${market}`) === d.signalTime) {
           const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : "Supertrend flip";
           d = { market, action: "hold", reason: `Already traded this ${what}` };
+        }
+        // Momentum filter: skip entries with weak MACD momentum (the backtest's "skip" lines).
+        if (d.action !== "hold" && config.strategy.momentum.skip.includes(strat)) {
+          const m = momentumCheck(candles, d.action === "enter_long" ? 1 : -1);
+          d = m.pass
+            ? { ...d, reason: `${d.reason}. Momentum filter: ${m.reason} ✓` }
+            : { market, action: "hold", reason: `Momentum filter: ${m.reason} -- ${strat} ${d.action === "enter_long" ? "long" : "short"} skipped` };
         }
         // Volatility Stop trend filter: longs only in its uptrend, shorts only in its downtrend.
         if (d.action !== "hold" && config.strategy.vstop.filter.includes(strat)) {

@@ -56,3 +56,11 @@ export function momentumMultiplier(hist: number[], index: number, direction: 1 |
   }
   return n === 0 ? 0.5 : 0.5 + 0.5 * (below / n);
 }
+
+/**
+ * Momentum filter thresholds on momentumMultiplier's 0.5-1.0 score:
+ *   against -- skip when MACD momentum isn't on the trade's side at all
+ *   half    -- also skip when it's weaker than half of the last 200 candles
+ */
+export const MOMENTUM_SKIP_LEVELS = { against: 0.5 + 1e-9, half: 0.75 } as const;
+export type MomentumSkipLevel = keyof typeof MOMENTUM_SKIP_LEVELS;

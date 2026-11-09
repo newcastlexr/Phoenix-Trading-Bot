@@ -2,7 +2,7 @@ import type { Candle, OpenPosition } from "./types.js";
 import { config, candlesNeeded } from "./config.js";
 import { computeUtBot } from "./indicators/utbot.js";
 import { computeSupertrend } from "./indicators/supertrend.js";
-import { macdHistogram, momentumMultiplier } from "./indicators/macd.js";
+import { macdHistogram, momentumMultiplier, MOMENTUM_SKIP_LEVELS } from "./indicators/macd.js";
 import { evaluateEntry, mrcChannel, reevaluatePosition } from "./strategy.js";
 
 /**
@@ -237,9 +237,9 @@ function simulateDivergence(market: string, c: Candle[], hist: number[], minMult
  * first, so price crossed the target after it). No new trade on the
  * candle a trade closed on.
  */
-function simulateMrc(market: string, c: Candle[], hist: number[], minMult: number, allow: Allow): BtTrade[] {
+function simulateMrc(market: string, c: Candle[], hist: number[], minMult: number, allow: Allow, stopPct?: number): BtTrade[] {
   const ch = mrcChannel(c);
-  const m = config.strategy.mrc;
+  const m = { ...config.strategy.mrc, stopPct: stopPct ?? config.strategy.mrc.stopPct };
   const taker = takerFee();
   const maker = makerFee();
   const trades: BtTrade[] = [];
@@ -291,8 +291,8 @@ function simulateMrc(market: string, c: Candle[], hist: number[], minMult: numbe
 }
 
 /** Momentum filters: skip a trade whose momentum size would be below this. */
-export const SKIP_AGAINST = 0.5 + 1e-9; // MACD histogram not on the trade's side
-export const SKIP_WEAK_HALF = 0.75; // weaker than half of the last 200 candles
+export const SKIP_AGAINST = MOMENTUM_SKIP_LEVELS.against; // MACD histogram not on the trade's side
+export const SKIP_WEAK_HALF = MOMENTUM_SKIP_LEVELS.half; // weaker than half of the last 200 candles
 
 /**
  * All trades one strategy would have taken on one market's finished candles.
@@ -300,9 +300,16 @@ export const SKIP_WEAK_HALF = 0.75; // weaker than half of the last 200 candles
  * entries (trend filter) -- simulated, not just filtered afterwards, so a
  * skipped trade leaves the market free for the next signal, as it would live.
  */
-export function backtestMarket(market: string, closed: Candle[], strategy: BtStrategy, minMult = 0, allow: Allow = () => true): BtTrade[] {
+export function backtestMarket(
+  market: string,
+  closed: Candle[],
+  strategy: BtStrategy,
+  minMult = 0,
+  allow: Allow = () => true,
+  opts: { mrcStopPct?: number } = {}
+): BtTrade[] {
   const hist = macdHistogram(closed);
-  if (strategy === "mrc") return simulateMrc(market, closed, hist, minMult, allow);
+  if (strategy === "mrc") return simulateMrc(market, closed, hist, minMult, allow, opts.mrcStopPct);
   return strategy === "divergence"
     ? simulateDivergence(market, closed, hist, minMult, allow)
     : simulateTrend(market, strategy, closed, hist, minMult, allow);
