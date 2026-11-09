@@ -48,6 +48,15 @@ with synthetic data and touches neither the network nor vulcan:
 npx tsx src/smoketest.ts
 ```
 
+### Render start command
+
+Use `sh scripts/start.sh`. It keeps the vulcan binary on the persistent disk
+(`~/.vulcan/bin/vulcan`), so restarts don't depend on GitHub being up -- the
+old `curl ... install.sh | sh && npm start` re-downloaded vulcan on every
+start, and when GitHub returned 504 (2026-11-09) the bot started without it
+and crashed. It retries the first download 5 times; to upgrade vulcan,
+delete `~/.vulcan/bin/vulcan` and restart.
+
 ### Backtest
 
 `src/backtest.ts` replays the strategies over real Phoenix candles (market
