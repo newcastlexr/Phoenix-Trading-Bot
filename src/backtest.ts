@@ -16,9 +16,11 @@
 // BACKTEST_STRATEGIES (default utbot,supertrend,divergence,mrc) picks strategies;
 // BACKTEST_MARGIN_USD (default 10) is the money each trade uses.
 import { VulcanClient } from "./execution/vulcanClient.js";
-import { closedCandles } from "./indicators/supertrend.js";
+import { closedCandles, intervalSeconds as intervalSecondsOf } from "./indicators/supertrend.js";
 import { config } from "./config.js";
 import { mrcLabel } from "./strategy.js";
+import { vstopLabel, vstopMinBars, vstopTrendSeries, vstopTimeframeSec } from "./vstopFilter.js";
+import { timeframeLabel } from "./indicators/vstop.js";
 import {
   backtestMarket,
   summarize,
@@ -116,6 +118,19 @@ async function main() {
   );
   for (const p of problems) out.push(`  note: ${p}`);
 
+  // Volatility Stop trend filter: its trend as of each candle's close, per market.
+  const vstop = new Map<string, Array<boolean | null>>();
+  let vstopProblem = "";
+  for (const { market, candles } of data) {
+    const r = vstopTrendSeries(candles);
+    if ("reason" in r) vstopProblem = r.reason;
+    else if (r.trend.some((t) => t !== null)) vstop.set(market, r.trend);
+  }
+  if (!vstopProblem && vstop.size === 0) {
+    const htfBars = Math.floor((Math.max(...counts) * (intervalSecondsOf(config.candleInterval))) / vstopTimeframeSec());
+    vstopProblem = `not enough history -- it needs ${vstopMinBars()} finished ${timeframeLabel(vstopTimeframeSec())} candles, these ${Math.max(...counts)} ${config.candleInterval} candles make about ${htfBars}`;
+  }
+
   for (const strategy of strategies) {
     const all: BtTrade[] = [];
     const perMarket: string[] = [];
@@ -146,7 +161,7 @@ async function main() {
     const against = skip(SKIP_AGAINST);
     const half = skip(SKIP_WEAK_HALF);
     const line = (label: string, x: BtSummary) =>
-      `  ${label} ${x.trades} trades, ${x.trades ? Math.round((100 * x.wins) / x.trades) : 0}% won, ${money(x.normalUsd)}   worst drop ${money(x.normalWorstDropUsd)}`;
+      `  ${label} ${x.trades} trade${x.trades === 1 ? "" : "s"}, ${x.trades ? Math.round((100 * x.wins) / x.trades) : 0}% won, ${money(x.normalUsd)}   worst drop ${money(x.normalWorstDropUsd)}`;
     out.push(line("Skip if momentum is AGAINST the trade:", against));
     out.push(line("Skip the weaker half too (under 75%): ", half));
     const best = [
@@ -155,6 +170,31 @@ async function main() {
       { name: "skipping the weaker half", usd: half.normalUsd },
     ].sort((a, b) => b.usd - a.usd)[0];
     out.push(`  -> at full size, most profit came from ${best.name} (${money(best.usd)})`);
+    // Trend filter, compared over the same stretch (once the filter has enough history).
+    if (vstopProblem) out.push(`  Trend filter, ${vstopLabel()}: ${vstopProblem}`);
+    else {
+      const run = (useFilter: boolean) =>
+        summarize(
+          data
+            .filter(({ market }) => vstop.has(market))
+            .flatMap(({ market, candles }) => {
+              const t = vstop.get(market)!;
+              return backtestMarket(market, candles, strategy, 0, (i, side) => t[i] !== null && (!useFilter || t[i] === (side === 1)));
+            }),
+          marginUsd
+        );
+      const firstTime = Math.min(
+        ...data.filter(({ market }) => vstop.has(market)).map(({ market, candles }) => candles[vstop.get(market)!.findIndex((t) => t !== null)].time)
+      );
+      const without = run(false);
+      const withF = run(true);
+      out.push(`  Trend filter, ${vstopLabel()} -- from ${day(firstTime)} on, once it has enough history${vstop.size < data.length ? ` (${vstop.size} of ${data.length} markets)` : ""}:`);
+      out.push(line("  without the filter:", without));
+      out.push(line("  with the filter:   ", withF));
+      out.push(
+        `  -> the filter ${withF.normalUsd > without.normalUsd ? "HELPED" : "did NOT help"} (${money(withF.normalUsd - without.normalUsd)})${without.trades < 30 ? " (under 30 trades -- a hint, not proof)" : ""}`
+      );
+    }
     out.push(`  Exits: ${Object.entries(s.exits).map(([k, v]) => `${v} ${k}`).join(", ")}`);
     out.push(`  By market: ${perMarket.join(", ")}`);
   }

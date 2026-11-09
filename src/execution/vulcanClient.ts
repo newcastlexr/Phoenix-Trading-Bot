@@ -328,13 +328,13 @@ export class VulcanClient {
     }
   }
 
-  async getRecentCandles(market: string, limitOverride?: number): Promise<Candle[]> {
+  async getRecentCandles(market: string, limitOverride?: number, interval: string = config.candleInterval): Promise<Candle[]> {
     const data = await runVulcan<unknown>([
       "market",
       "candles",
       market,
       "--interval",
-      config.candleInterval,
+      interval,
       "--limit",
       String(limitOverride ?? candlesNeeded()),
     ]);

@@ -17,6 +17,7 @@ import {
 import { loadPositions, savePositions } from "./state/positionStore.js";
 import { notifyDiscord } from "./notify/discord.js";
 import { runBacktestOnceInBackground } from "./autoBacktest.js";
+import { vstopTrend } from "./vstopFilter.js";
 import { isTrendStrategy, type OpenPosition, type TradeDecision } from "./types.js";
 
 // Loaded from positions-state.json if a previous run left anything open --
@@ -36,6 +37,8 @@ const tpFailures = new Map<string, number>();
 const signalActed = new Map<string, number>();
 // Last Discord alert about a failed entry, per market (at most hourly).
 const entryFailureNotified = new Map<string, number>();
+// Markets already warned on Discord that the Volatility Stop filter can't be worked out.
+const vstopWarned = new Set<string>();
 
 async function main() {
   const vulcan = new VulcanClient();
@@ -275,6 +278,23 @@ async function runCycleInner(vulcan: VulcanClient) {
         if (d.action !== "hold" && d.signalTime !== undefined && signalActed.get(`${strat}:${market}`) === d.signalTime) {
           const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : "Supertrend flip";
           d = { market, action: "hold", reason: `Already traded this ${what}` };
+        }
+        // Volatility Stop trend filter: longs only in its uptrend, shorts only in its downtrend.
+        if (d.action !== "hold" && config.strategy.vstop.filter.includes(strat)) {
+          const f = await vstopTrend(vulcan, market);
+          const long = d.action === "enter_long";
+          if (!f.ok) {
+            d = { market, action: "hold", reason: `Trend filter: ${f.reason} -- ${long ? "long" : "short"} skipped` };
+            if (!vstopWarned.has(market)) {
+              vstopWarned.add(market);
+              await notifyDiscord(`⚠️ **${market}: Volatility Stop filter unavailable** -- ${f.reason}. Filtered strategies won't trade ${market} until it is. A shorter VSTOP_LENGTH needs less history; VSTOP_FILTER=off turns the filter off.`);
+            }
+          } else if (f.trendUp !== long) {
+            d = { market, action: "hold", reason: `Trend filter: ${f.label} is in ${f.trendUp ? "UPtrend" : "DOWNtrend"} (line $${+f.stop.toPrecision(6)}) -- ${strat} ${long ? "long" : "short"} skipped` };
+          } else {
+            vstopWarned.delete(market);
+            d = { ...d, reason: `${d.reason}. Trend filter: ${f.label} is in ${f.trendUp ? "uptrend" : "downtrend"} (line $${+f.stop.toPrecision(6)}) ✓` };
+          }
         }
         if (d.action !== "hold") {
           decision = d;

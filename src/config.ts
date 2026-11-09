@@ -119,6 +119,21 @@ export const config = {
       outerMult: numEnv("MRC_OUTER_MULT", 2.5),
       stopPct: numEnv("MRC_STOP_PCT", 5),
     },
+    // Volatility Stop (TradingView "Volatility Stop MTF") as a TREND FILTER:
+    // listed strategies may only go long while the higher-timeframe stop is
+    // in uptrend, and only short while it's in downtrend. The trend changes
+    // only when a finished higher-timeframe candle closes through the line
+    // (breaches inside the candle are ignored). Filters entries only.
+    // VSTOP_FILTER: "all", a list like "mrc,divergence", or empty/off.
+    // Defaults = the owner's chart: close, Length 300, ATR factor 3, 3x the
+    // chart timeframe (VSTOP_TIMEFRAME, e.g. "4h", overrides the multiple).
+    vstop: {
+      filter: parseFilterStrategies(strEnv("VSTOP_FILTER", "")),
+      length: numEnv("VSTOP_LENGTH", 300),
+      atrFactor: numEnv("VSTOP_ATR_FACTOR", 3),
+      tfMultiple: numEnv("VSTOP_TF_MULTIPLE", 3),
+      timeframe: strEnv("VSTOP_TIMEFRAME", ""),
+    },
   },
 
   // Isolated margin caps a position's risk to its own posted collateral
@@ -199,6 +214,14 @@ if (config.mode === "live" && !config.walletName) {
 function oneOf<T extends string>(value: string, allowed: readonly T[], fallback: T): T {
   // Case-insensitive, so "supersmoother" or "HL2" in Render still match.
   return allowed.find((a) => a.toLowerCase() === value.toLowerCase()) ?? fallback;
+}
+
+function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc"> {
+  const v = raw.trim().toLowerCase();
+  if (v === "" || v === "off" || v === "false" || v === "none") return [];
+  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc"];
+  const known = ["divergence", "supertrend", "utbot", "mrc"] as const;
+  return [...new Set(v.split(",").map((x) => x.trim()).filter((x): x is (typeof known)[number] => (known as readonly string[]).includes(x)))];
 }
 
 function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc"> {

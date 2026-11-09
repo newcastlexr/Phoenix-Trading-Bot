@@ -10,7 +10,7 @@ import { notifyDiscord } from "./notify/discord.js";
 // Change this to have the bot run the backtest once more after the next
 // deploy. A marker file on the persistent disk (~/.vulcan) records that this
 // run was posted, so ordinary restarts don't repeat it.
-const BACKTEST_RUN_ID = "2026-11-01-mrc";
+const BACKTEST_RUN_ID = "2026-11-08-vstop-filter";
 
 /** Discord allows 2,000 characters per message; leave room for the code block. */
 function discordChunks(text: string, limit = 1900): string[] {
@@ -58,7 +58,7 @@ export function runBacktestOnceInBackground(): void {
       try {
         if (report) {
           logger.info(`Backtest results:\n${report}`);
-          await notifyDiscord("📊 **Backtest results** -- UT Bot, Supertrend, divergence and the new Mean Reversion Channel, each with normal sizing vs momentum sizing vs skipping weak-momentum trades. Replayed on past candles only; no trades were placed.");
+          await notifyDiscord("📊 **Backtest results** -- UT Bot, Supertrend, divergence and Mean Reversion Channel: normal sizing vs momentum sizing vs skipping weak-momentum trades, and with vs without the Volatility Stop trend filter. Replayed on past candles only; no trades were placed.");
           for (const chunk of discordChunks(report)) await notifyDiscord("```\n" + chunk + "\n```");
         }
         if (err) {

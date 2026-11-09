@@ -25,6 +25,12 @@ import { evaluateEntry, mrcChannel, reevaluatePosition } from "./strategy.js";
  */
 export type BtStrategy = "utbot" | "supertrend" | "divergence" | "mrc";
 
+/**
+ * Extra entry check, e.g. the Volatility Stop trend filter: given the last
+ * finished candle at decision time and the trade's side, may it open?
+ */
+export type Allow = (signalIndex: number, side: 1 | -1) => boolean;
+
 export interface BtTrade {
   market: string;
   side: 1 | -1;
@@ -94,7 +100,7 @@ function trendSignals(strategy: "utbot" | "supertrend", c: Candle[]): TrendSigna
   };
 }
 
-function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Candle[], hist: number[], minMult: number): BtTrade[] {
+function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Candle[], hist: number[], minMult: number, allow: Allow): BtTrade[] {
   const sig = trendSignals(strategy, c);
   const trades: BtTrade[] = [];
   const fee = takerFee();
@@ -123,7 +129,7 @@ function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Cand
         const stillBeyondLine = side === 1 ? entry > line : entry < line;
         const stop = sig.stopFor(i, side);
         const mult = momentumMultiplier(hist, i, side);
-        if (stillBeyondLine && !stopPastLiquidation(entry, stop) && mult >= minMult) {
+        if (stillBeyondLine && !stopPastLiquidation(entry, stop) && mult >= minMult && allow(i, side)) {
           pos = { side, entry, stop, entryIndex: i + 1, mult };
         }
       }
@@ -133,7 +139,7 @@ function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Cand
   return trades;
 }
 
-function simulateDivergence(market: string, c: Candle[], hist: number[], minMult: number): BtTrade[] {
+function simulateDivergence(market: string, c: Candle[], hist: number[], minMult: number, allow: Allow): BtTrade[] {
   const trades: BtTrade[] = [];
   const taker = takerFee();
   const maker = makerFee();
@@ -194,7 +200,7 @@ function simulateDivergence(market: string, c: Candle[], hist: number[], minMult
         const pink = d.partialTakeProfitPrice!;
         const orange = d.finalTakeProfitPrice!;
         const mult = momentumMultiplier(hist, i, side);
-        if (!stopPastLiquidation(entry, stop) && mult >= minMult) {
+        if (!stopPastLiquidation(entry, stop) && mult >= minMult && allow(i, side)) {
           // First stage = collateral + PROFIT_SHARE_AT_PARTIAL_PCT of the profit at the first target
           const recovery = perNotional + (config.risk.profitShareAtPartialPct / 100) * Math.max(0, (side * (pink - entry)) / entry);
           let first = Math.min(1, (recovery * entry) / pink);
@@ -231,7 +237,7 @@ function simulateDivergence(market: string, c: Candle[], hist: number[], minMult
  * first, so price crossed the target after it). No new trade on the
  * candle a trade closed on.
  */
-function simulateMrc(market: string, c: Candle[], hist: number[], minMult: number): BtTrade[] {
+function simulateMrc(market: string, c: Candle[], hist: number[], minMult: number, allow: Allow): BtTrade[] {
   const ch = mrcChannel(c);
   const m = config.strategy.mrc;
   const taker = takerFee();
@@ -274,7 +280,7 @@ function simulateMrc(market: string, c: Candle[], hist: number[], minMult: numbe
     const entry = side === 1 ? Math.min(k.open, ln.s2) : Math.max(k.open, ln.r2);
     const stop = entry * (1 - (side * m.stopPct) / 100);
     const mult = momentumMultiplier(hist, i - 1, side);
-    if (stopPastLiquidation(entry, stop) || mult < minMult) continue;
+    if (stopPastLiquidation(entry, stop) || mult < minMult || !allow(i - 1, side)) continue; // decided on candle i-1's lines
     pos = { side, entry, stop, tp: side === 1 ? ln.s1 : ln.r1, entryIndex: i, mult };
     // The entry candle: the touch came first, then the rest of the candle.
     if (side === 1 ? k.low <= stop : k.high >= stop) close(stop, i, "stop", taker);
@@ -290,16 +296,16 @@ export const SKIP_WEAK_HALF = 0.75; // weaker than half of the last 200 candles
 
 /**
  * All trades one strategy would have taken on one market's finished candles.
- * minMult > 0 skips entries with weaker momentum -- simulated, not just
- * filtered afterwards, so a skipped trade leaves the market free for the
- * next signal, as it would live.
+ * minMult > 0 skips entries with weaker momentum, and `allow` can veto
+ * entries (trend filter) -- simulated, not just filtered afterwards, so a
+ * skipped trade leaves the market free for the next signal, as it would live.
  */
-export function backtestMarket(market: string, closed: Candle[], strategy: BtStrategy, minMult = 0): BtTrade[] {
+export function backtestMarket(market: string, closed: Candle[], strategy: BtStrategy, minMult = 0, allow: Allow = () => true): BtTrade[] {
   const hist = macdHistogram(closed);
-  if (strategy === "mrc") return simulateMrc(market, closed, hist, minMult);
+  if (strategy === "mrc") return simulateMrc(market, closed, hist, minMult, allow);
   return strategy === "divergence"
-    ? simulateDivergence(market, closed, hist, minMult)
-    : simulateTrend(market, strategy, closed, hist, minMult);
+    ? simulateDivergence(market, closed, hist, minMult, allow)
+    : simulateTrend(market, strategy, closed, hist, minMult, allow);
 }
 
 export interface BtSummary {
