@@ -55,6 +55,15 @@ export const config = {
   // Candle timeframe used for signal evaluation. Must be one of Vulcan's
   // enumerated intervals: 1m, 5m, 15m, 1h, 4h, 1d.
   candleInterval: strEnv("CANDLE_INTERVAL", "15m"),
+  // Optional candle size per strategy (DIVERGENCE_INTERVAL, SUPERTREND_INTERVAL,
+  // UTBOT_INTERVAL, MRC_INTERVAL); unset = CANDLE_INTERVAL. E.g. Supertrend on
+  // 4h while MRC and divergence stay on 5m.
+  strategyIntervals: {
+    divergence: strEnv("DIVERGENCE_INTERVAL", ""),
+    supertrend: strEnv("SUPERTREND_INTERVAL", ""),
+    utbot: strEnv("UTBOT_INTERVAL", ""),
+    mrc: strEnv("MRC_INTERVAL", ""),
+  } as Record<string, string>,
   candleLookback: numEnv("CANDLE_LOOKBACK", 200),
   // Timezone for the candle times quoted in decision logs / Discord, so a
   // signal can be found on your own chart.
@@ -267,4 +276,29 @@ function utbotSettings(which: "BUY" | "SELL"): { keyValue: number; atrPeriod: nu
     atrPeriod: numEnv(`UTBOT_${which}_ATR_PERIOD`, numEnv("UTBOT_ATR_PERIOD", 10)),
     heikinAshi: bool(strEnv(`UTBOT_${which}_HEIKIN_ASHI`, strEnv("UTBOT_HEIKIN_ASHI", "false"))),
   };
+}
+
+const VALID_INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"];
+const BASE_INTERVAL = config.candleInterval;
+
+/** The candle size a strategy trades on (its *_INTERVAL, else CANDLE_INTERVAL). */
+export function intervalFor(strategy: string | undefined): string {
+  const iv = strategy ? config.strategyIntervals[strategy] : "";
+  return iv && VALID_INTERVALS.includes(iv) ? iv : BASE_INTERVAL;
+}
+
+/**
+ * Runs synchronous strategy code as if CANDLE_INTERVAL were `interval` --
+ * every indicator, "finished candle" check and message then uses that
+ * strategy's own candle size. Synchronous only, so nothing else can run
+ * while the interval is switched.
+ */
+export function withInterval<T>(interval: string, fn: () => T): T {
+  const prev = config.candleInterval;
+  config.candleInterval = interval;
+  try {
+    return fn();
+  } finally {
+    config.candleInterval = prev;
+  }
 }

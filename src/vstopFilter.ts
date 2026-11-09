@@ -21,16 +21,17 @@ import { logger } from "./logger.js";
  */
 const PHOENIX_INTERVALS = ["1d", "4h", "1h", "15m", "5m", "1m"];
 
-export function vstopTimeframeSec(): number {
+/** The higher timeframe: VSTOP_TIMEFRAME, else VSTOP_TF_MULTIPLE x the strategy's candle size. */
+export function vstopTimeframeSec(chartInterval: string = config.candleInterval): number {
   const v = config.strategy.vstop;
   const fixed = v.timeframe ? parseTimeframe(v.timeframe) : null;
-  return fixed ?? Math.round(intervalSeconds(config.candleInterval) * v.tfMultiple);
+  return fixed ?? Math.round(intervalSeconds(chartInterval) * v.tfMultiple);
 }
 
 /** "3h Volatility Stop (Length 300, ATR x3)" */
-export function vstopLabel(): string {
+export function vstopLabel(chartInterval: string = config.candleInterval): string {
   const v = config.strategy.vstop;
-  return `${timeframeLabel(vstopTimeframeSec())} Volatility Stop (Length ${v.length}, ATR x${v.atrFactor})`;
+  return `${timeframeLabel(vstopTimeframeSec(chartInterval))} Volatility Stop (Length ${v.length}, ATR x${v.atrFactor})`;
 }
 
 /** Fewest higher-timeframe candles the bot will judge the trend from. */
@@ -55,14 +56,20 @@ const cache = new Map<string, { until: number; result: VStopResult }>();
 let workingLimit: number | null = null;
 
 /** The trend of the last finished higher-timeframe candle, refreshed once per higher-timeframe close. */
-export async function vstopTrend(vulcan: VulcanClient, market: string, nowSec = Date.now() / 1000): Promise<VStopResult> {
-  const hit = cache.get(market);
+export async function vstopTrend(
+  vulcan: VulcanClient,
+  market: string,
+  nowSec = Date.now() / 1000,
+  chartInterval: string = config.candleInterval
+): Promise<VStopResult> {
+  const htfSec = vstopTimeframeSec(chartInterval);
+  const key = `${market}:${htfSec}`;
+  const hit = cache.get(key);
   if (hit && nowSec < hit.until) return hit.result;
 
-  const htfSec = vstopTimeframeSec();
   const base = baseIntervalFor(htfSec);
   const baseSec = intervalSeconds(base);
-  const label = vstopLabel();
+  const label = vstopLabel(chartInterval);
   const want = Math.ceil(((config.strategy.vstop.length + 400) * htfSec) / baseSec);
   // Phoenix's per-request maximum isn't documented: ask for plenty, step down if refused.
   const tries = [workingLimit ?? want, 3000, 2000, 1000, 500].filter((n, k, all) => n <= want && all.indexOf(n) === k);
@@ -92,7 +99,7 @@ export async function vstopTrend(vulcan: VulcanClient, market: string, nowSec = 
       until = htf[htf.length - 1].end + htfSec + 30; // next higher-timeframe close
     }
   }
-  cache.set(market, { until, result });
+  cache.set(key, { until, result });
   return result;
 }
 

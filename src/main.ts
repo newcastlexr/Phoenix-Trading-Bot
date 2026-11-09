@@ -1,4 +1,4 @@
-import { config } from "./config.js";
+import { config, intervalFor, withInterval } from "./config.js";
 import { logger, logDecision } from "./logger.js";
 import { VulcanClient, type LivePosition } from "./execution/vulcanClient.js";
 import { planTakeProfits } from "./takeProfitPlan.js";
@@ -19,7 +19,7 @@ import { notifyDiscord } from "./notify/discord.js";
 import { runBacktestOnceInBackground } from "./autoBacktest.js";
 import { vstopTrend } from "./vstopFilter.js";
 import { momentumCheck } from "./momentumFilter.js";
-import { isTrendStrategy, type OpenPosition, type TradeDecision } from "./types.js";
+import { isTrendStrategy, type Candle, type OpenPosition, type TradeDecision } from "./types.js";
 
 // Loaded from positions-state.json if a previous run left anything open --
 // a restart with no persisted state used to begin blind to its own
@@ -57,6 +57,8 @@ async function main() {
     risk: config.risk,
   });
   runBacktestOnceInBackground();
+  // Checked hourly: the weekly backtest runs when a week has passed since the last one.
+  setInterval(runBacktestOnceInBackground, 60 * 60 * 1000).unref();
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
@@ -219,14 +221,18 @@ async function runCycleInner(vulcan: VulcanClient) {
 
     // Mean Reversion Channel trades exit only at their take-profit or stop.
     if (pos.strategy === "mrc") continue;
-    const candles = await vulcan.getRecentCandles(pos.market);
+    // Each strategy's exits read its own candle size (SUPERTREND_INTERVAL etc.).
+    const posInterval = intervalFor(pos.strategy);
+    const candles = await vulcan.getRecentCandles(pos.market, undefined, posInterval);
     if (isTrendStrategy(pos.strategy)) {
-      const flipReason = pos.strategy === "utbot" ? utbotExitReason(pos, candles) : supertrendExitReason(pos, candles);
+      const flipReason = withInterval(posInterval, () =>
+        pos.strategy === "utbot" ? utbotExitReason(pos, candles) : supertrendExitReason(pos, candles)
+      );
       if (flipReason) await flattenPosition(vulcan, pos, flipReason);
       continue;
     }
     const fundingRate = await vulcan.getFundingRate(pos.market).catch(() => null);
-    const { stillValid, reason: reevalReason } = reevaluatePosition(pos, candles, fundingRate);
+    const { stillValid, reason: reevalReason } = withInterval(posInterval, () => reevaluatePosition(pos, candles, fundingRate));
     if (!stillValid) {
       logger.warn("Thesis no longer holds, exiting early", { market: pos.market, reason: reevalReason });
       await flattenPosition(vulcan, pos, reevalReason);
@@ -261,9 +267,17 @@ async function runCycleInner(vulcan: VulcanClient) {
         continue;
       }
 
-      const candles = await vulcan.getRecentCandles(market);
+      // Candles per candle size: each strategy reads its own (SUPERTREND_INTERVAL etc.).
+      const baseInterval = config.candleInterval;
+      const byInterval = new Map<string, Candle[]>();
+      byInterval.set(baseInterval, await vulcan.getRecentCandles(market));
+      const candlesFor = async (iv: string): Promise<Candle[]> => {
+        if (!byInterval.has(iv)) byInterval.set(iv, await vulcan.getRecentCandles(market, undefined, iv));
+        return byInterval.get(iv)!;
+      };
+      const baseCandles = byInterval.get(baseInterval)!;
       checkFailures.delete(market);
-      const currentPrice = candles[candles.length - 1]?.close;
+      const currentPrice = baseCandles[baseCandles.length - 1]?.close;
       if (!currentPrice) continue;
 
       // Run the configured strategies in order; the first that wants to
@@ -273,28 +287,32 @@ async function runCycleInner(vulcan: VulcanClient) {
       let decision: TradeDecision = { market, action: "hold", reason: "" };
       const holdReasons: string[] = [];
       for (const strat of config.strategy.strategies) {
-        let d =
+        const iv = intervalFor(strat);
+        const candles = await candlesFor(iv);
+        let d = withInterval(iv, () =>
           strat === "supertrend"
             ? evaluateSupertrendEntry(market, candles, currentPrice)
             : strat === "utbot"
               ? evaluateUtBotEntry(market, candles, currentPrice)
               : strat === "mrc"
                 ? evaluateMrcEntry(market, candles, currentPrice)
-                : evaluateEntry(market, candles, currentPrice);
+                : evaluateEntry(market, candles, currentPrice)
+        );
         if (d.action !== "hold" && d.signalTime !== undefined && signalActed.get(`${strat}:${market}`) === d.signalTime) {
           const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : "Supertrend flip";
           d = { market, action: "hold", reason: `Already traded this ${what}` };
         }
         // Momentum filter: skip entries with weak MACD momentum (the backtest's "skip" lines).
         if (d.action !== "hold" && config.strategy.momentum.skip.includes(strat)) {
-          const m = momentumCheck(candles, d.action === "enter_long" ? 1 : -1);
+          const side = d.action === "enter_long" ? 1 : -1;
+          const m = withInterval(iv, () => momentumCheck(candles, side));
           d = m.pass
             ? { ...d, reason: `${d.reason}. Momentum filter: ${m.reason} ✓` }
             : { market, action: "hold", reason: `Momentum filter: ${m.reason} -- ${strat} ${d.action === "enter_long" ? "long" : "short"} skipped` };
         }
         // Volatility Stop trend filter: longs only in its uptrend, shorts only in its downtrend.
         if (d.action !== "hold" && config.strategy.vstop.filter.includes(strat)) {
-          const f = await vstopTrend(vulcan, market);
+          const f = await vstopTrend(vulcan, market, undefined, iv);
           const long = d.action === "enter_long";
           if (!f.ok) {
             d = { market, action: "hold", reason: `Trend filter: ${f.reason} -- ${long ? "long" : "short"} skipped` };

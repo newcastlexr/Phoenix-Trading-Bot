@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,18 +47,29 @@ function runChild(script: string, args: string[], env: NodeJS.ProcessEnv): Promi
 }
 
 /**
- * Runs the backtest once after a deploy, in separate processes one after
+ * Runs the backtest once after a deploy and then weekly, in separate processes one after
  * another so the trading loop isn't slowed, and posts the results to
  * Discord -- for checking them from a phone without the Render Shell. The
  * bot's own candle size gets the full report; the other sizes in
  * COMPARE_INTERVALS get two-line summaries. Market data only: never touches
  * the wallet or places an order. BACKTEST_ON_START=false turns it off.
  */
+let running = false;
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
 export function runBacktestOnceInBackground(): void {
-  if (!config.discordWebhookUrl || process.env.BACKTEST_ON_START === "false") return;
+  if (!config.discordWebhookUrl || running) return;
   const markerDir = join(homedir(), ".vulcan");
   const marker = join(markerDir, `backtest-posted-${BACKTEST_RUN_ID}`);
-  if (existsSync(marker)) return;
+  const lastRunFile = join(markerDir, "backtest-last-run");
+  const afterDeploy = process.env.BACKTEST_ON_START !== "false" && !existsSync(marker);
+  // Weekly: 5m candles only reach back a week, so a fresh run each week builds
+  // up evidence across different weeks. BACKTEST_WEEKLY=false turns it off.
+  // (no record yet: count from the last deploy run, so a deploy doesn't trigger a repeat)
+  const lastRun = existsSync(lastRunFile) ? statSync(lastRunFile).mtimeMs : existsSync(marker) ? statSync(marker).mtimeMs : 0;
+  const weekly = process.env.BACKTEST_WEEKLY !== "false" && existsSync(marker) && Date.now() - lastRun >= WEEK_MS;
+  if (!afterDeploy && !weekly) return;
+  running = true;
 
   const script = join(dirname(fileURLToPath(import.meta.url)), "backtest.js");
   logger.info("Running the backtest in the background; results go to Discord", { runId: BACKTEST_RUN_ID });
@@ -68,7 +79,7 @@ export function runBacktestOnceInBackground(): void {
       if (full.out) {
         logger.info(`Backtest results:\n${full.out}`);
         await notifyDiscord(
-          `📊 **Backtest results (${config.candleInterval} candles)** -- each strategy: every trade, momentum sizing and skipping, MRC stop sizes, and with vs without the Volatility Stop trend filter. Replayed on past candles only; no trades were placed. Other candle sizes follow.`
+          `📊 **${weekly ? "Weekly backtest" : "Backtest results"} (your settings: each strategy on its own candle size)** -- every trade, momentum sizing and skipping, MRC stop sizes, and with vs without the Volatility Stop trend filter. Replayed on past candles only; no trades were placed. Other candle sizes follow.`
         );
         for (const chunk of discordChunks(full.out)) await notifyDiscord("```\n" + chunk + "\n```");
       }
@@ -92,8 +103,11 @@ export function runBacktestOnceInBackground(): void {
       }
       mkdirSync(markerDir, { recursive: true });
       writeFileSync(marker, new Date().toISOString());
+      writeFileSync(lastRunFile, new Date().toISOString());
     } catch (e) {
       logger.warn("Couldn't post backtest results", { error: e instanceof Error ? e.message : String(e) });
+    } finally {
+      running = false;
     }
   })();
 }
