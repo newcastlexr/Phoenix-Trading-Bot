@@ -329,15 +329,18 @@ export class VulcanClient {
   }
 
   async getRecentCandles(market: string, limitOverride?: number, interval: string = config.candleInterval): Promise<Candle[]> {
-    const data = await runVulcan<unknown>([
-      "market",
-      "candles",
-      market,
-      "--interval",
-      interval,
-      "--limit",
-      String(limitOverride ?? candlesNeeded()),
-    ]);
+    const args = ["market", "candles", market, "--interval", interval, "--limit", String(limitOverride ?? candlesNeeded())];
+    let data: unknown;
+    try {
+      data = await runVulcan<unknown>(args);
+    } catch (err) {
+      // Read-only, so safe to try once more: a brief network blip reaching
+      // Phoenix ("HTTP request failed: error sending request") shouldn't
+      // cost a market its check. Not for "input" errors (bad symbol/limit).
+      if (err instanceof VulcanError && err.category === "input") throw err;
+      await new Promise((r) => setTimeout(r, 2000));
+      data = await runVulcan<unknown>(args);
+    }
     const raw = Array.isArray(data) ? data : ((data as Record<string, unknown>)?.candles as unknown[]) ?? [];
     return (raw as Record<string, unknown>[]).map(toCandle);
   }

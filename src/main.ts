@@ -37,6 +37,8 @@ const tpFailures = new Map<string, number>();
 const signalActed = new Map<string, number>();
 // Last Discord alert about a failed entry, per market (at most hourly).
 const entryFailureNotified = new Map<string, number>();
+// Checks in a row that failed before any signal (market data unreadable), per market.
+const checkFailures = new Map<string, number>();
 // Markets already warned on Discord that the Volatility Stop filter can't be worked out.
 const vstopWarned = new Set<string>();
 
@@ -234,6 +236,8 @@ async function runCycleInner(vulcan: VulcanClient) {
   if (circuitBreaker.isTripped()) return;
 
   for (const market of config.markets) {
+    // Where a failure happened: reading market data / deciding, or placing the order.
+    let stage: "checking" | "ordering" = "checking";
     try {
       if (openPositions.some((p) => p.market === market)) continue; // already in this market
 
@@ -257,6 +261,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       }
 
       const candles = await vulcan.getRecentCandles(market);
+      checkFailures.delete(market);
       const currentPrice = candles[candles.length - 1]?.close;
       if (!currentPrice) continue;
 
@@ -308,6 +313,7 @@ async function runCycleInner(vulcan: VulcanClient) {
         logDecision({ market, action: "hold", inputs: { currentPrice }, reasoning: decision.reason });
         continue;
       }
+      stage = "ordering";
 
       const side = decision.action === "enter_long" ? "bid" : "ask";
       const sizing = sizePosition({
@@ -416,6 +422,21 @@ async function runCycleInner(vulcan: VulcanClient) {
       // 2026-10-23, blocked VVV..MORPHO every minute). Log it, alert
       // at most hourly, and move on to the next market.
       const message = err instanceof Error ? err.message : String(err);
+      if (stage === "checking") {
+        // Couldn't even read the market (e.g. a brief network blip reaching
+        // Phoenix's price data) -- no signal existed. Skipped this round;
+        // only worth a Discord alert if it keeps happening.
+        const n = (checkFailures.get(market) ?? 0) + 1;
+        checkFailures.set(market, n);
+        logger.warn("Couldn't check this market this round -- skipping it", { market, failuresInARow: n, error: message });
+        if (n >= 5 && Date.now() - (entryFailureNotified.get(market) ?? 0) > 60 * 60 * 1000) {
+          entryFailureNotified.set(market, Date.now());
+          void notifyDiscord(
+            `⚠️ **${market}: can't read market data from Phoenix** -- failed ${n} checks in a row, so the bot can't look for trades there until it works again. Nothing was traded. Last error: ${message.slice(0, 400)}`
+          );
+        }
+        continue;
+      }
       logger.error("Entry failed for this market -- moving on to the next", { market, error: message });
       if (Date.now() - (entryFailureNotified.get(market) ?? 0) > 60 * 60 * 1000) {
         entryFailureNotified.set(market, Date.now());
