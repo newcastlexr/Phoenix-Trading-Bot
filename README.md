@@ -48,6 +48,20 @@ with synthetic data and touches neither the network nor vulcan:
 npx tsx src/smoketest.ts
 ```
 
+### MRC settings optimizer
+
+`node dist/optimize.js` (or `node dist/optimize.js 1h SOL BTC`) replays MRC
+on every market with every combination of length (100-300), inner (0.5-1.5)
+and outer (1.5-3.5) multipliers, stop (2-8%) and momentum filter -- 1,260
+combinations per candle size -- picking on the first 70% of the history and
+CHECKING the picks on the last 30% they never saw. It reports your current
+settings, the best 5 in the tuning period with their check results, the
+"steadiest" combination (best average with its one-step neighbours, least
+likely to be luck), and how many of the top 10 stayed profitable in the
+check period. The bot runs it once after a deploy (per `OPTIMIZE_RUN_ID` in
+`src/autoBacktest.ts`) and posts it to Discord. Price source stays
+`MRC_SOURCE`.
+
 ### Render start command
 
 Use `sh scripts/start.sh`. It keeps the vulcan binary on the persistent disk

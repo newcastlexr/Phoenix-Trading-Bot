@@ -11,6 +11,8 @@ import { notifyDiscord } from "./notify/discord.js";
 // deploy. A marker file on the persistent disk (~/.vulcan) records that this
 // run was posted, so ordinary restarts don't repeat it.
 const BACKTEST_RUN_ID = "2026-11-09-forecast";
+// Same idea for the MRC settings optimizer (posted once per id).
+const OPTIMIZE_RUN_ID = "2026-11-10-mrc";
 
 /** Discord allows 2,000 characters per message; leave room for the code block. */
 function discordChunks(text: string, limit = 1900): string[] {
@@ -33,16 +35,32 @@ function discordChunks(text: string, limit = 1900): string[] {
 const COMPARE_INTERVALS = ["5m", "1h", "4h"];
 
 /** Runs one backtest in a child process; returns its report without log lines. */
-function runChild(script: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ out: string; err?: string }> {
+function runChild(
+  script: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ out: string; err?: string }> {
   return new Promise((resolve) => {
-    execFile(process.execPath, [script, ...args], { env, maxBuffer: 5 * 1024 * 1024, timeout: 20 * 60 * 1000 }, (err, stdout, stderr) => {
-      const out = String(stdout)
-        .split("\n")
-        .filter((l) => !/^\d{4}-\d\d-\d\dT\S+ \[(info|warn|error|debug)\]/.test(l))
-        .join("\n")
-        .trim();
-      resolve({ out, err: err ? (String(stderr).trim() || err.message).slice(0, 1500) : undefined });
-    });
+    execFile(
+      process.execPath,
+      [script, ...args],
+      { env, maxBuffer: 5 * 1024 * 1024, timeout: 20 * 60 * 1000 },
+      (err, stdout, stderr) => {
+        const out = String(stdout)
+          .split("\n")
+          .filter(
+            (l) => !/^\d{4}-\d\d-\d\dT\S+ \[(info|warn|error|debug)\]/.test(l),
+          )
+          .join("\n")
+          .trim();
+        resolve({
+          out,
+          err: err
+            ? (String(stderr).trim() || err.message).slice(0, 1500)
+            : undefined,
+        });
+      },
+    );
   });
 }
 
@@ -62,50 +80,101 @@ export function runBacktestOnceInBackground(): void {
   const markerDir = join(homedir(), ".vulcan");
   const marker = join(markerDir, `backtest-posted-${BACKTEST_RUN_ID}`);
   const lastRunFile = join(markerDir, "backtest-last-run");
-  const afterDeploy = process.env.BACKTEST_ON_START !== "false" && !existsSync(marker);
+  const afterDeploy =
+    process.env.BACKTEST_ON_START !== "false" && !existsSync(marker);
   // Weekly: 5m candles only reach back a week, so a fresh run each week builds
   // up evidence across different weeks. BACKTEST_WEEKLY=false turns it off.
   // (no record yet: count from the last deploy run, so a deploy doesn't trigger a repeat)
-  const lastRun = existsSync(lastRunFile) ? statSync(lastRunFile).mtimeMs : existsSync(marker) ? statSync(marker).mtimeMs : 0;
-  const weekly = process.env.BACKTEST_WEEKLY !== "false" && existsSync(marker) && Date.now() - lastRun >= WEEK_MS;
-  if (!afterDeploy && !weekly) return;
+  const lastRun = existsSync(lastRunFile)
+    ? statSync(lastRunFile).mtimeMs
+    : existsSync(marker)
+      ? statSync(marker).mtimeMs
+      : 0;
+  const weekly =
+    process.env.BACKTEST_WEEKLY !== "false" &&
+    existsSync(marker) &&
+    Date.now() - lastRun >= WEEK_MS;
+  const optMarker = join(markerDir, `optimizer-posted-${OPTIMIZE_RUN_ID}`);
+  const optimize =
+    process.env.BACKTEST_ON_START !== "false" && !existsSync(optMarker);
+  if (!afterDeploy && !weekly && !optimize) return;
   running = true;
 
   const script = join(dirname(fileURLToPath(import.meta.url)), "backtest.js");
-  logger.info("Running the backtest in the background; results go to Discord", { runId: BACKTEST_RUN_ID });
+  logger.info("Running the backtest in the background; results go to Discord", {
+    runId: BACKTEST_RUN_ID,
+  });
   void (async () => {
     try {
-      const full = await runChild(script, [], process.env);
-      if (full.out) {
-        logger.info(`Backtest results:\n${full.out}`);
-        await notifyDiscord(
-          `📊 **${weekly ? "Weekly backtest" : "Backtest results"} (your settings: each strategy on its own candle size)** -- every trade, momentum sizing and skipping, MRC stop sizes, and with vs without the Volatility Stop trend filter. Replayed on past candles only; no trades were placed. Other candle sizes follow.`
-        );
-        for (const chunk of discordChunks(full.out)) await notifyDiscord("```\n" + chunk + "\n```");
-      }
-      if (full.err) {
-        logger.warn("Backtest run failed", { error: full.err });
-        await notifyDiscord(`⚠️ **Backtest didn't finish** -- ${full.err}`);
-      }
+      if (afterDeploy || weekly) {
+        const full = await runChild(script, [], process.env);
+        if (full.out) {
+          logger.info(`Backtest results:\n${full.out}`);
+          await notifyDiscord(
+            `📊 **${weekly ? "Weekly backtest" : "Backtest results"} (your settings: each strategy on its own candle size)** -- every trade, momentum sizing and skipping, MRC stop sizes, and with vs without the Volatility Stop trend filter. Replayed on past candles only; no trades were placed. Other candle sizes follow.`,
+          );
+          for (const chunk of discordChunks(full.out))
+            await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        if (full.err) {
+          logger.warn("Backtest run failed", { error: full.err });
+          await notifyDiscord(`⚠️ **Backtest didn't finish** -- ${full.err}`);
+        }
 
-      const others: string[] = [];
-      for (const iv of COMPARE_INTERVALS.filter((iv) => iv !== config.candleInterval)) {
-        const r = await runChild(script, ["--summary"], { ...process.env, CANDLE_INTERVAL: iv });
-        if (r.out) others.push(r.out);
-        if (r.err) others.push(`${iv} candles: didn't finish -- ${r.err.split("\n")[0].slice(0, 300)}`);
+        const others: string[] = [];
+        for (const iv of COMPARE_INTERVALS.filter(
+          (iv) => iv !== config.candleInterval,
+        )) {
+          const r = await runChild(script, ["--summary"], {
+            ...process.env,
+            CANDLE_INTERVAL: iv,
+          });
+          if (r.out) others.push(r.out);
+          if (r.err)
+            others.push(
+              `${iv} candles: didn't finish -- ${r.err.split("\n")[0].slice(0, 300)}`,
+            );
+        }
+        if (others.length) {
+          logger.info(`Backtest summaries:\n${others.join("\n\n")}`);
+          await notifyDiscord(
+            "📊 **Same strategies on other candle sizes** -- line 1: every trade (trades, win rate, result, worst drop). Line 2: skipping weak momentum, MRC's best stop size, and the trend filter vs the same stretch without it.",
+          );
+          for (const chunk of discordChunks(others.join("\n\n")))
+            await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(marker, new Date().toISOString());
+        writeFileSync(lastRunFile, new Date().toISOString());
       }
-      if (others.length) {
-        logger.info(`Backtest summaries:\n${others.join("\n\n")}`);
-        await notifyDiscord(
-          "📊 **Same strategies on other candle sizes** -- line 1: every trade (trades, win rate, result, worst drop). Line 2: skipping weak momentum, MRC's best stop size, and the trend filter vs the same stretch without it."
+      if (optimize) {
+        logger.info(
+          "Running the MRC settings optimizer in the background; results go to Discord",
         );
-        for (const chunk of discordChunks(others.join("\n\n"))) await notifyDiscord("```\n" + chunk + "\n```");
+        const r = await runChild(
+          join(dirname(fileURLToPath(import.meta.url)), "optimize.js"),
+          [],
+          process.env,
+        );
+        if (r.out) {
+          logger.info(`MRC optimizer results:\n${r.out}`);
+          await notifyDiscord(
+            "🔧 **MRC settings optimizer** -- for each candle size: hundreds of setting combinations, picked on the first 70% of the history and then CHECKED on the last 30% they never saw. Trust the check numbers; settings that only shine in the tuning period were fitted to luck.",
+          );
+          for (const chunk of discordChunks(r.out))
+            await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        if (r.err)
+          await notifyDiscord(
+            `⚠️ **MRC optimizer didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`,
+          );
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(optMarker, new Date().toISOString());
       }
-      mkdirSync(markerDir, { recursive: true });
-      writeFileSync(marker, new Date().toISOString());
-      writeFileSync(lastRunFile, new Date().toISOString());
     } catch (e) {
-      logger.warn("Couldn't post backtest results", { error: e instanceof Error ? e.message : String(e) });
+      logger.warn("Couldn't post backtest results", {
+        error: e instanceof Error ? e.message : String(e),
+      });
     } finally {
       running = false;
     }
