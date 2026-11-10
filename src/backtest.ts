@@ -48,6 +48,10 @@ function settingsLabel(s: BtStrategy): string {
     return b === sell ? `${b}, safety stop ${c.utbotStopAtr} ATR` : `buy copy ${b} / sell copy ${sell}, safety stop ${c.utbotStopAtr} ATR`;
   }
   if (s === "supertrend") return `ATR ${c.supertrendAtrLength} x ${c.supertrendMultiplier}, safety stop ${c.supertrendStopAtr} ATR`;
+  if (s === "forecast") {
+    const f = c.forecast;
+    return `LuxAlgo Adaptive Harmonic Forecast: ${f.sines} cycles fitted to ${f.lookback} closes, refit every candle; long/short when the next forecast turn is a bottom/top within ${f.entryWithin} candles, exit on the opposite, stop ${f.stopPct}%`;
+  }
   if (s === "harmonic") {
     const h = c.harmonic;
     return `XoRonX engine, ATR zigzag ${h.zzAtrMultiplier}x${h.zzAtrPeriod}; enter at the PRZ, stop at its far edge, targets ${h.target1} / ${h.target2} of AD, time limit ${h.timeLimit}x pattern length`;
@@ -73,10 +77,10 @@ async function main() {
   const summaryMode = args.includes("--summary"); // two lines per strategy, for comparing candle sizes
   const argMarkets = args.filter((a) => !/^\d+$/.test(a) && !a.startsWith("--")).map((a) => a.toUpperCase());
   const markets = argMarkets.length ? argMarkets : config.markets;
-  const strategies = (process.env.BACKTEST_STRATEGIES || "utbot,supertrend,divergence,mrc,harmonic")
+  const strategies = (process.env.BACKTEST_STRATEGIES || "utbot,supertrend,divergence,mrc,harmonic,forecast")
     .split(",")
     .map((s) => s.trim().toLowerCase())
-    .filter((s): s is BtStrategy => ["utbot", "supertrend", "divergence", "mrc", "harmonic"].includes(s));
+    .filter((s): s is BtStrategy => ["utbot", "supertrend", "divergence", "mrc", "harmonic", "forecast"].includes(s));
   const marginRaw = Number(process.env.BACKTEST_MARGIN_USD);
   const marginUsd = Number.isFinite(marginRaw) && marginRaw > 0 ? marginRaw : 10;
   const notional = marginUsd / marginPerNotional();

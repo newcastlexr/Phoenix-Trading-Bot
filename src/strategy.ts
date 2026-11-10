@@ -4,6 +4,7 @@ import { findRetestFib } from "./indicators/retestFib.js";
 import { closedCandles, computeSupertrend, intervalSeconds, latestFlip } from "./indicators/supertrend.js";
 import { computeUtBot } from "./indicators/utbot.js";
 import { computeMrc, type MrcPoint } from "./indicators/mrc.js";
+import { forecastTurns } from "./indicators/forecast.js";
 import { runHpf, HPF_DEFAULTS, HPF_PATTERNS, type HpfMatch, type HpfSettings } from "./indicators/hpf.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
@@ -455,4 +456,48 @@ export function evaluateHarmonicEntry(market: string, candles: Candle[], current
     finalTakeProfitPrice: t2,
     maxHoldMs: holdBars * intervalSeconds(config.candleInterval) * 1000,
   };
+}
+
+/**
+ * The forecast's signal at the close of candle `lastIdx` (closes up to it
+ * only): +1 = the next turning point is a bottom within
+ * FORECAST_ENTRY_WITHIN candles, -1 = a top, 0 = neither.
+ */
+export function forecastSignal(closes: number[], lastIdx: number): { side: 1 | -1 | 0; text: string } {
+  const f = config.strategy.forecast;
+  const r = forecastTurns(closes.slice(0, lastIdx + 1), f.lookback, f.minPeriod, f.sines, f.bars);
+  if (!r) return { side: 0, text: "no forecast (not enough candles or no cycles found)" };
+  const next = r.turns[0];
+  const cycles = `cycles ${r.fit.periods.join(", ")}`;
+  if (!next) return { side: 0, text: `no turn forecast in the next ${f.bars} candles (${cycles})` };
+  const text = `next forecast turn: a ${next.kind} in ${next.barsAhead} candle${next.barsAhead === 1 ? "" : "s"} near ${px(next.price)} (${cycles})`;
+  if (next.barsAhead > f.entryWithin) return { side: 0, text };
+  return { side: next.kind === "bottom" ? 1 : -1, text };
+}
+
+/** Forecast entry on the last finished candle's refit. */
+export function evaluateForecastEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
+  const closed = closedCandles(candles, config.candleInterval);
+  const sig = forecastSignal(closed.map((k) => k.close), closed.length - 1);
+  if (sig.side === 0) return { market, action: "hold", reason: `Forecast: ${sig.text}` };
+  const pct = config.strategy.forecast.stopPct / 100;
+  return {
+    market,
+    action: sig.side === 1 ? "enter_long" : "enter_short",
+    strategy: "forecast",
+    signalTime: closed[closed.length - 1].time,
+    reason: `Forecast (${config.candleInterval}, LuxAlgo Adaptive Harmonic Forecast): ${sig.text} -> ${sig.side === 1 ? "long" : "short"}. Exits when a fresh forecast says the opposite; safety stop ${config.strategy.forecast.stopPct}%`,
+    stopLossPrice: sig.side === 1 ? currentPrice * (1 - pct) : currentPrice * (1 + pct),
+  };
+}
+
+/** Exit a forecast trade when the latest finished candle's refit says the opposite. */
+export function forecastExitReason(pos: OpenPosition, candles: Candle[]): string | null {
+  const closed = closedCandles(candles, config.candleInterval);
+  const last = closed[closed.length - 1];
+  if (!last || (last.time + intervalSeconds(config.candleInterval)) * 1000 <= pos.openedAt) return null; // no candle finished since entry
+  const sig = forecastSignal(closed.map((k) => k.close), closed.length - 1);
+  const long = pos.side === "bid";
+  if ((long && sig.side === -1) || (!long && sig.side === 1)) return `forecast flipped: ${sig.text}`;
+  return null;
 }

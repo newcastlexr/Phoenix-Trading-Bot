@@ -64,6 +64,7 @@ export const config = {
     utbot: strEnv("UTBOT_INTERVAL", ""),
     mrc: strEnv("MRC_INTERVAL", ""),
     harmonic: strEnv("HARMONIC_INTERVAL", ""),
+    forecast: strEnv("FORECAST_INTERVAL", ""),
   } as Record<string, string>,
   candleLookback: numEnv("CANDLE_LOOKBACK", 200),
   // Timezone for the candle times quoted in decision logs / Discord, so a
@@ -169,6 +170,21 @@ export const config = {
       target2: numEnv("HARMONIC_TARGET2", 1.272),
       timeLimit: numEnv("HARMONIC_TIME_LIMIT", 3),
     },
+    // LuxAlgo "Adaptive Harmonic Forecast" (src/indicators/forecast.ts): fits
+    // the strongest price cycles to the last FORECAST_LOOKBACK closes and
+    // extends them FORECAST_BARS ahead. Rule (the indicator has none): long
+    // when the forecast's next turning point is a BOTTOM within
+    // FORECAST_ENTRY_WITHIN candles, short when it's a TOP; exit (and
+    // reverse) when a fresh forecast says the opposite; safety stop
+    // FORECAST_STOP_PCT from entry. Refit on every finished candle.
+    forecast: {
+      lookback: numEnv("FORECAST_LOOKBACK", 100),
+      sines: numEnv("FORECAST_SINES", 5),
+      minPeriod: numEnv("FORECAST_MIN_PERIOD", 10),
+      bars: numEnv("FORECAST_BARS", 50),
+      entryWithin: numEnv("FORECAST_ENTRY_WITHIN", 3),
+      stopPct: numEnv("FORECAST_STOP_PCT", 3),
+    },
     // Momentum filter (MACD 12/26/9): listed strategies skip entries whose
     // MACD momentum is weak -- the backtest's "skip" lines, live. Level
     // "half" (default) skips momentum weaker than half of the last 200
@@ -260,16 +276,16 @@ function oneOf<T extends string>(value: string, allowed: readonly T[], fallback:
   return allowed.find((a) => a.toLowerCase() === value.toLowerCase()) ?? fallback;
 }
 
-function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic"> {
+function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast"> {
   const v = raw.trim().toLowerCase();
   if (v === "" || v === "off" || v === "false" || v === "none") return [];
-  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic"];
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic"] as const;
+  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast"];
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast"] as const;
   return [...new Set(v.split(",").map((x) => x.trim()).filter((x): x is (typeof known)[number] => (known as readonly string[]).includes(x)))];
 }
 
-function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic"> {
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic"] as const;
+function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast"> {
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast"] as const;
   const list = raw
     .toLowerCase()
     .split(",")
@@ -294,6 +310,7 @@ export function candlesNeeded(): number {
   if (s.strategies.includes("mrc")) n = Math.max(n, 2 * s.mrc.length + 100);
   // The harmonic engine analyzes the last 1000 candles, like the indicator.
   if (s.strategies.includes("harmonic")) n = Math.max(n, 1000);
+  if (s.strategies.includes("forecast")) n = Math.max(n, s.forecast.lookback + 20);
   return Math.ceil(n);
 }
 

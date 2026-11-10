@@ -3,7 +3,7 @@ import { config, candlesNeeded } from "./config.js";
 import { computeUtBot } from "./indicators/utbot.js";
 import { computeSupertrend } from "./indicators/supertrend.js";
 import { macdHistogram, momentumMultiplier, MOMENTUM_SKIP_LEVELS } from "./indicators/macd.js";
-import { evaluateEntry, harmonicExits, harmonicSetupsAt, harmonicTriggered, mrcChannel, reevaluatePosition } from "./strategy.js";
+import { evaluateEntry, forecastSignal, harmonicExits, harmonicSetupsAt, harmonicTriggered, mrcChannel, reevaluatePosition } from "./strategy.js";
 import type { HpfMatch } from "./indicators/hpf.js";
 
 /**
@@ -24,7 +24,7 @@ import type { HpfMatch } from "./indicators/hpf.js";
  * Each trade also carries its MACD momentum size (0.5-1.0x) so normal and
  * momentum sizing can be compared on exactly the same trades.
  */
-export type BtStrategy = "utbot" | "supertrend" | "divergence" | "mrc" | "harmonic";
+export type BtStrategy = "utbot" | "supertrend" | "divergence" | "mrc" | "harmonic" | "forecast";
 
 /**
  * Extra entry check, e.g. the Volatility Stop trend filter: given the last
@@ -68,12 +68,40 @@ interface TrendSignals {
   line: (i: number, side: 1 | -1) => number;
   exitLong: (i: number) => boolean;
   exitShort: (i: number) => boolean;
-  stopFor: (i: number, side: 1 | -1) => number;
+  stopFor: (i: number, side: 1 | -1, entry: number) => number;
   warmup: number;
 }
 
-function trendSignals(strategy: "utbot" | "supertrend", c: Candle[]): TrendSignals {
+// The forecast refits on every candle; cache its signals per candle list (the
+// backtest replays the same candles several times).
+const forecastCache = new WeakMap<Candle[], Map<string, Array<1 | -1 | 0>>>();
+function forecastSignals(c: Candle[]): Array<1 | -1 | 0> {
+  let m = forecastCache.get(c);
+  if (!m) forecastCache.set(c, (m = new Map()));
+  const key = JSON.stringify(config.strategy.forecast);
+  let v = m.get(key);
+  if (!v) {
+    const closes = c.map((k) => k.close);
+    v = c.map((_, i) => forecastSignal(closes, i).side);
+    m.set(key, v);
+  }
+  return v;
+}
+
+function trendSignals(strategy: "utbot" | "supertrend" | "forecast", c: Candle[]): TrendSignals {
   const s = config.strategy;
+  if (strategy === "forecast") {
+    const f = forecastSignals(c);
+    const pct = s.forecast.stopPct / 100;
+    return {
+      signal: (i) => f[i],
+      line: (_i, side) => (side === 1 ? -Infinity : Infinity), // no line to stay beyond
+      exitLong: (i) => f[i] === -1,
+      exitShort: (i) => f[i] === 1,
+      stopFor: (_i, side, entry) => (side === 1 ? entry * (1 - pct) : entry * (1 + pct)),
+      warmup: s.forecast.lookback - 1,
+    };
+  }
   if (strategy === "utbot") {
     const B = computeUtBot(c, s.utbotBuy.keyValue, s.utbotBuy.atrPeriod, s.utbotBuy.heikinAshi);
     const S = computeUtBot(c, s.utbotSell.keyValue, s.utbotSell.atrPeriod, s.utbotSell.heikinAshi);
@@ -101,7 +129,7 @@ function trendSignals(strategy: "utbot" | "supertrend", c: Candle[]): TrendSigna
   };
 }
 
-function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Candle[], hist: number[], minMult: number, allow: Allow): BtTrade[] {
+function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forecast", c: Candle[], hist: number[], minMult: number, allow: Allow): BtTrade[] {
   const sig = trendSignals(strategy, c);
   const trades: BtTrade[] = [];
   const fee = takerFee();
@@ -128,7 +156,7 @@ function simulateTrend(market: string, strategy: "utbot" | "supertrend", c: Cand
         const entry = c[i + 1].open;
         const line = sig.line(i, side);
         const stillBeyondLine = side === 1 ? entry > line : entry < line;
-        const stop = sig.stopFor(i, side);
+        const stop = sig.stopFor(i, side, entry);
         const mult = momentumMultiplier(hist, i, side);
         if (stillBeyondLine && !stopPastLiquidation(entry, stop) && mult >= minMult && allow(i, side)) {
           pos = { side, entry, stop, entryIndex: i + 1, mult };
