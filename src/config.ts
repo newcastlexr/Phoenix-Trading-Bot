@@ -63,6 +63,7 @@ export const config = {
     supertrend: strEnv("SUPERTREND_INTERVAL", ""),
     utbot: strEnv("UTBOT_INTERVAL", ""),
     mrc: strEnv("MRC_INTERVAL", ""),
+    harmonic: strEnv("HARMONIC_INTERVAL", ""),
   } as Record<string, string>,
   candleLookback: numEnv("CANDLE_LOOKBACK", 200),
   // Timezone for the candle times quoted in decision logs / Discord, so a
@@ -142,6 +143,30 @@ export const config = {
       atrFactor: numEnv("VSTOP_ATR_FACTOR", 3),
       tfMultiple: numEnv("VSTOP_TF_MULTIPLE", 3),
       timeframe: strEnv("VSTOP_TIMEFRAME", ""),
+    },
+    // Harmonic XABCD patterns (src/indicators/harmonic.ts): once X-A-B-C fit
+    // a pattern, wait for price to reach the projected D, then trade the
+    // reversal. Targets are fractions of the A-to-D move measured from D;
+    // stop = HARMONIC_STOP_PCT_OF_T1 % of the entry-to-target-1 distance,
+    // beyond entry; closed if still open after HARMONIC_TIME_LIMIT pattern
+    // lengths (X to D). Defaults follow the owner's reees indicator settings.
+    harmonic: {
+      pivots: strEnv("HARMONIC_PIVOTS", "5,10")
+        .split(",")
+        .map((x) => Math.round(Number(x)))
+        .filter((x) => x >= 2 && x <= 50),
+      tolerancePct: numEnv("HARMONIC_TOLERANCE_PCT", 15),
+      minScore: numEnv("HARMONIC_MIN_SCORE", 90),
+      types: strEnv("HARMONIC_PATTERNS", "gartley,bat,butterfly,crab,cypher")
+        .toLowerCase()
+        .split(",")
+        .map((x) => x.trim())
+        .filter((x): x is "gartley" | "bat" | "butterfly" | "crab" | "cypher" => ["gartley", "bat", "butterfly", "crab", "cypher"].includes(x)),
+      target1: numEnv("HARMONIC_TARGET1", 0.618),
+      target2: numEnv("HARMONIC_TARGET2", 1.272),
+      stopPctOfT1: numEnv("HARMONIC_STOP_PCT_OF_T1", 75),
+      timeLimit: numEnv("HARMONIC_TIME_LIMIT", 3),
+      maxWait: numEnv("HARMONIC_MAX_WAIT", 1.5),
     },
     // Momentum filter (MACD 12/26/9): listed strategies skip entries whose
     // MACD momentum is weak -- the backtest's "skip" lines, live. Level
@@ -234,16 +259,16 @@ function oneOf<T extends string>(value: string, allowed: readonly T[], fallback:
   return allowed.find((a) => a.toLowerCase() === value.toLowerCase()) ?? fallback;
 }
 
-function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc"> {
+function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic"> {
   const v = raw.trim().toLowerCase();
   if (v === "" || v === "off" || v === "false" || v === "none") return [];
-  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc"];
-  const known = ["divergence", "supertrend", "utbot", "mrc"] as const;
+  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic"];
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic"] as const;
   return [...new Set(v.split(",").map((x) => x.trim()).filter((x): x is (typeof known)[number] => (known as readonly string[]).includes(x)))];
 }
 
-function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc"> {
-  const known = ["divergence", "supertrend", "utbot", "mrc"] as const;
+function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic"> {
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic"] as const;
   const list = raw
     .toLowerCase()
     .split(",")
@@ -266,6 +291,7 @@ export function candlesNeeded(): number {
   if (s.strategies.includes("supertrend")) n = Math.max(n, s.supertrendAtrLength + 100);
   // The channel's smoothing needs ~2x its length to match TradingView's to 0.01%.
   if (s.strategies.includes("mrc")) n = Math.max(n, 2 * s.mrc.length + 100);
+  if (s.strategies.includes("harmonic")) n = Math.max(n, 500);
   return Math.ceil(n);
 }
 

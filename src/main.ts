@@ -7,6 +7,7 @@ import { marginForNotional, sizePosition } from "./risk/riskManager.js";
 import {
   evaluateEntry,
   evaluateMrcEntry,
+  evaluateHarmonicEntry,
   evaluateSupertrendEntry,
   evaluateUtBotEntry,
   reevaluatePosition,
@@ -219,8 +220,13 @@ async function runCycleInner(vulcan: VulcanClient) {
       }
     }
 
-    // Mean Reversion Channel trades exit only at their take-profit or stop.
-    if (pos.strategy === "mrc") continue;
+    // Harmonic time limit: close a trade that hasn't finished within its window.
+    if (pos.deadline !== undefined && Date.now() > pos.deadline) {
+      await flattenPosition(vulcan, pos, "time limit reached -- the pattern didn't play out in time");
+      continue;
+    }
+    // Mean Reversion Channel and harmonic trades exit only at their take-profits, stop or time limit.
+    if (pos.strategy === "mrc" || pos.strategy === "harmonic") continue;
     // Each strategy's exits read its own candle size (SUPERTREND_INTERVAL etc.).
     const posInterval = intervalFor(pos.strategy);
     const candles = await vulcan.getRecentCandles(pos.market, undefined, posInterval);
@@ -296,10 +302,12 @@ async function runCycleInner(vulcan: VulcanClient) {
               ? evaluateUtBotEntry(market, candles, currentPrice)
               : strat === "mrc"
                 ? evaluateMrcEntry(market, candles, currentPrice)
-                : evaluateEntry(market, candles, currentPrice)
+                : strat === "harmonic"
+                  ? evaluateHarmonicEntry(market, candles, currentPrice)
+                  : evaluateEntry(market, candles, currentPrice)
         );
         if (d.action !== "hold" && d.signalTime !== undefined && signalActed.get(`${strat}:${market}`) === d.signalTime) {
-          const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : "Supertrend flip";
+          const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : strat === "harmonic" ? "harmonic pattern" : "Supertrend flip";
           d = { market, action: "hold", reason: `Already traded this ${what}` };
         }
         // Momentum filter: skip entries with weak MACD momentum (the backtest's "skip" lines).
@@ -404,6 +412,7 @@ async function runCycleInner(vulcan: VulcanClient) {
         partialTaken: false,
         strategy: decision.strategy ?? "divergence",
         openedAt: Date.now(),
+        ...(decision.maxHoldMs !== undefined ? { deadline: Date.now() + decision.maxHoldMs } : {}),
       };
       openPositions.push(position);
       if (decision.strategy && decision.signalTime !== undefined) signalActed.set(`${decision.strategy}:${market}`, decision.signalTime);

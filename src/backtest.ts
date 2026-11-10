@@ -48,6 +48,10 @@ function settingsLabel(s: BtStrategy): string {
     return b === sell ? `${b}, safety stop ${c.utbotStopAtr} ATR` : `buy copy ${b} / sell copy ${sell}, safety stop ${c.utbotStopAtr} ATR`;
   }
   if (s === "supertrend") return `ATR ${c.supertrendAtrLength} x ${c.supertrendMultiplier}, safety stop ${c.supertrendStopAtr} ATR`;
+  if (s === "harmonic") {
+    const h = c.harmonic;
+    return `${h.types.join("/")}, swings of ${h.pivots.join(" & ")} candles, ratio miss <= ${h.tolerancePct}%, score >= ${h.minScore}; targets ${h.target1} / ${h.target2} of AD, stop ${h.stopPctOfT1}% of the way to target 1, time limit ${h.timeLimit}x pattern length`;
+  }
   if (s === "mrc") {
     return `${mrcLabel()}; enter at the outer lines, take profit at the inner lines, stop ${c.mrc.stopPct}%; needs ${2 * c.mrc.length} candles of warm-up`;
   }
@@ -69,10 +73,10 @@ async function main() {
   const summaryMode = args.includes("--summary"); // two lines per strategy, for comparing candle sizes
   const argMarkets = args.filter((a) => !/^\d+$/.test(a) && !a.startsWith("--")).map((a) => a.toUpperCase());
   const markets = argMarkets.length ? argMarkets : config.markets;
-  const strategies = (process.env.BACKTEST_STRATEGIES || "utbot,supertrend,divergence,mrc")
+  const strategies = (process.env.BACKTEST_STRATEGIES || "utbot,supertrend,divergence,mrc,harmonic")
     .split(",")
     .map((s) => s.trim().toLowerCase())
-    .filter((s): s is BtStrategy => s === "utbot" || s === "supertrend" || s === "divergence" || s === "mrc");
+    .filter((s): s is BtStrategy => ["utbot", "supertrend", "divergence", "mrc", "harmonic"].includes(s));
   const marginRaw = Number(process.env.BACKTEST_MARGIN_USD);
   const marginUsd = Number.isFinite(marginRaw) && marginRaw > 0 ? marginRaw : 10;
   const notional = marginUsd / marginPerNotional();

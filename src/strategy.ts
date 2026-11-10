@@ -4,6 +4,7 @@ import { findRetestFib } from "./indicators/retestFib.js";
 import { closedCandles, computeSupertrend, intervalSeconds, latestFlip } from "./indicators/supertrend.js";
 import { computeUtBot } from "./indicators/utbot.js";
 import { computeMrc, type MrcPoint } from "./indicators/mrc.js";
+import { findPivots, harmonicSetups, type HarmonicSetup, type Swing } from "./indicators/harmonic.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
 import { config } from "./config.js";
@@ -376,5 +377,64 @@ export function evaluateMrcEntry(market: string, candles: Candle[], currentPrice
     // One target: both take-profit stages at the same price = a single full exit.
     partialTakeProfitPrice: target,
     finalTakeProfitPrice: target,
+  };
+}
+
+/** The harmonic settings, as the detector takes them. */
+export function harmonicOpts() {
+  const h = config.strategy.harmonic;
+  return { tolerance: h.tolerancePct / 100, minScore: h.minScore, types: h.types, target1: h.target1, target2: h.target2, maxWait: h.maxWait };
+}
+
+/** Pivots for every HARMONIC_PIVOTS strength. */
+export function harmonicPivots(closed: Candle[]): Map<number, Swing[]> {
+  return new Map(config.strategy.harmonic.pivots.map((k) => [k, findPivots(closed, k)]));
+}
+
+const HNAME: Record<string, string> = { gartley: "Gartley", bat: "Bat", butterfly: "Butterfly", crab: "Crab", cypher: "Cypher" };
+
+/** Stop and time limit for a harmonic trade entered at `entry`. */
+export function harmonicExits(s: HarmonicSetup, entry: number, lastIdx: number): { stop: number; holdBars: number } {
+  const dir = s.bull ? 1 : -1;
+  const stop = entry - dir * (config.strategy.harmonic.stopPctOfT1 / 100) * Math.abs(s.t1 - entry);
+  // Pattern length X -> D (D is now), times the time limit.
+  const holdBars = Math.max(1, Math.round(config.strategy.harmonic.timeLimit * (lastIdx + 1 - s.x.idx)));
+  return { stop, holdBars };
+}
+
+/**
+ * Harmonic entry: an armed X-A-B-C setup (see indicators/harmonic.ts) and
+ * the live price reaching its projected D -- long at a bullish D, short at
+ * a bearish one. Two take-profits (HARMONIC_TARGET1/2 of the A-to-D move),
+ * stop HARMONIC_STOP_PCT_OF_T1 % of the way to target 1 beyond entry, and a
+ * time limit. One trade per pattern (signalTime = point C).
+ */
+export function evaluateHarmonicEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
+  const closed = closedCandles(candles, config.candleInterval);
+  if (closed.length < 100) return { market, action: "hold", reason: `Harmonic needs 100+ finished ${config.candleInterval} candles` };
+  const lastIdx = closed.length - 1;
+  const setups = harmonicSetups(closed, lastIdx, harmonicPivots(closed), harmonicOpts());
+  if (setups.length === 0) return { market, action: "hold", reason: "Harmonic: no pattern waiting for its D" };
+  const s = setups.find((x) => (x.bull ? currentPrice <= x.d : currentPrice >= x.d));
+  if (!s) {
+    const w = setups[0];
+    return {
+      market,
+      action: "hold",
+      reason: `Harmonic: ${w.bull ? "bullish" : "bearish"} ${HNAME[w.type]} (score ${w.score.toFixed(0)}) waiting for D at ${px(w.d)}; price ${px(currentPrice)}`,
+    };
+  }
+  const { stop, holdBars } = harmonicExits(s, currentPrice, lastIdx);
+  const sec = intervalSeconds(config.candleInterval);
+  return {
+    market,
+    action: s.bull ? "enter_long" : "enter_short",
+    strategy: "harmonic",
+    signalTime: closed[s.c.idx].time,
+    reason: `Harmonic ${s.bull ? "bullish" : "bearish"} ${HNAME[s.type]} (${config.candleInterval}, swings of ${s.k}, score ${s.score.toFixed(0)}): X ${px(s.x.price)} A ${px(s.a.price)} B ${px(s.b.price)} C ${px(s.c.price)} -> price reached D ${px(s.d)}. Targets ${px(s.t1)} / ${px(s.t2)}, stop ${px(stop)}, closes after ${holdBars} candles if not done`,
+    stopLossPrice: stop,
+    partialTakeProfitPrice: s.t1,
+    finalTakeProfitPrice: s.t2,
+    maxHoldMs: holdBars * sec * 1000,
   };
 }

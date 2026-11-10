@@ -69,6 +69,8 @@ export interface OpenPosition {
   // Supertrend positions have no take-profit: they exit on the opposite flip.
   strategy?: TradeStrategy;
   openedAt: number;
+  /** Unix ms after which the bot closes the trade (harmonic time limit). */
+  deadline?: number;
 }
 
 export interface TradeDecision {
@@ -83,9 +85,11 @@ export interface TradeDecision {
   strategy?: TradeStrategy;
   /** Supertrend: open time of the finished candle the flip happened on. */
   signalTime?: number;
+  /** Close the trade if it's still open this long after entry (harmonic time limit). */
+  maxHoldMs?: number;
 }
 
-export type TradeStrategy = "divergence" | "supertrend" | "utbot" | "mrc";
+export type TradeStrategy = "divergence" | "supertrend" | "utbot" | "mrc" | "harmonic";
 
 /** Trend-following strategies: no take-profit, exit on the opposite signal. */
 export function isTrendStrategy(s: TradeStrategy | undefined): boolean {

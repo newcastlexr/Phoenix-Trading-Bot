@@ -3,7 +3,8 @@ import { config, candlesNeeded } from "./config.js";
 import { computeUtBot } from "./indicators/utbot.js";
 import { computeSupertrend } from "./indicators/supertrend.js";
 import { macdHistogram, momentumMultiplier, MOMENTUM_SKIP_LEVELS } from "./indicators/macd.js";
-import { evaluateEntry, mrcChannel, reevaluatePosition } from "./strategy.js";
+import { evaluateEntry, harmonicExits, harmonicOpts, harmonicPivots, mrcChannel, reevaluatePosition } from "./strategy.js";
+import { harmonicSetups } from "./indicators/harmonic.js";
 
 /**
  * Replays the bot's strategies over FINISHED candles, the way the live bot
@@ -23,7 +24,7 @@ import { evaluateEntry, mrcChannel, reevaluatePosition } from "./strategy.js";
  * Each trade also carries its MACD momentum size (0.5-1.0x) so normal and
  * momentum sizing can be compared on exactly the same trades.
  */
-export type BtStrategy = "utbot" | "supertrend" | "divergence" | "mrc";
+export type BtStrategy = "utbot" | "supertrend" | "divergence" | "mrc" | "harmonic";
 
 /**
  * Extra entry check, e.g. the Volatility Stop trend filter: given the last
@@ -38,7 +39,7 @@ export interface BtTrade {
   exitTime: number;
   ret: number; // after fees, as a fraction of the position's value
   mult: number; // momentum size multiplier for this trade
-  exit: "signal" | "stop" | "take-profit" | "early exit" | "still open";
+  exit: "signal" | "stop" | "take-profit" | "early exit" | "time limit" | "still open";
 }
 
 function numEnv(name: string, fallback: number): number {
@@ -290,6 +291,95 @@ function simulateMrc(market: string, c: Candle[], hist: number[], minMult: numbe
   return trades;
 }
 
+/**
+ * Harmonic patterns, as the live bot trades them: setups armed at the close
+ * of candle i-1 (same detector, indicators/harmonic.ts); during candle i a
+ * touch of the projected D opens the trade (at D, or the open on a gap).
+ * Exits: stop first (worst case), then target 1 (the owner's first-stage
+ * rule: collateral + PROFIT_SHARE_AT_PARTIAL_PCT of the profit) and target 2
+ * (limit orders, maker fee), or the time limit (closed at that candle's
+ * open). On the entry candle: stopped if it reached the stop, targets only
+ * if it CLOSED past them.
+ */
+function simulateHarmonic(market: string, c: Candle[], hist: number[], minMult: number, allow: Allow): BtTrade[] {
+  const trades: BtTrade[] = [];
+  const taker = takerFee();
+  const maker = makerFee();
+  const perNotional = marginPerNotional();
+  const pivots = harmonicPivots(c);
+  const opts = harmonicOpts();
+  const used = new Set<number>();
+  let lastExit = -1;
+  let pos: {
+    side: 1 | -1; entry: number; stop: number; t1: number; t2: number; first: number;
+    remaining: number; realized: number; entryIndex: number; until: number; mult: number;
+  } | null = null;
+  const sell = (fraction: number, price: number, fee: number) => {
+    const p = pos!;
+    p.realized += (fraction * p.side * (price - p.entry)) / p.entry - fraction * fee;
+    p.remaining -= fraction;
+  };
+  const finish = (i: number, exit: BtTrade["exit"]) => {
+    const p = pos!;
+    trades.push({ market, side: p.side, entryTime: c[p.entryIndex].time, exitTime: c[i].time, ret: p.realized - taker, mult: p.mult, exit });
+    pos = null;
+    lastExit = i;
+  };
+  // Stop, then targets, for candle i; `closeOnly`: entry candle (targets only if it closed past them).
+  const manage = (i: number, closeOnly: boolean) => {
+    const p = pos!;
+    const k = c[i];
+    const long = p.side === 1;
+    if (long ? k.low <= p.stop : k.high >= p.stop) {
+      const gapped = !closeOnly && (long ? k.open <= p.stop : k.open >= p.stop);
+      sell(p.remaining, gapped ? k.open : p.stop, taker);
+      finish(i, "stop");
+      return;
+    }
+    const reached = (t: number) => (closeOnly ? (long ? k.close >= t : k.close <= t) : long ? k.high >= t : k.low <= t);
+    if (p.remaining > 0.999 && reached(p.t1)) sell(p.first, p.t1, maker);
+    if (p.remaining > 1e-9 && p.remaining < 0.999 && reached(p.t2)) sell(p.remaining, p.t2, maker);
+    if (p.remaining <= 1e-9) finish(i, "take-profit");
+  };
+
+  for (let i = 100; i < c.length; i++) { // the live rule needs 100 finished candles
+    if (pos) {
+      const p = pos as { until: number; remaining: number };
+      if (i >= p.until) {
+        sell(p.remaining, c[i].open, taker);
+        finish(i, "time limit");
+        continue;
+      }
+      manage(i, false);
+      continue;
+    }
+    if (i === lastExit) continue;
+    const k = c[i];
+    for (const s of harmonicSetups(c, i - 1, pivots, opts)) {
+      if (used.has(s.c.idx)) continue;
+      if (s.bull ? k.low > s.d : k.high < s.d) continue;
+      used.add(s.c.idx);
+      const side: 1 | -1 = s.bull ? 1 : -1;
+      const entry = s.bull ? Math.min(k.open, s.d) : Math.max(k.open, s.d);
+      const { stop, holdBars } = harmonicExits(s, entry, i - 1);
+      const mult = momentumMultiplier(hist, i - 1, side);
+      if (stopPastLiquidation(entry, stop) || mult < minMult || !allow(i - 1, side)) break;
+      if (side * (s.t1 - entry) <= 0) break; // gapped past target 1 already
+      const recovery = perNotional + (config.risk.profitShareAtPartialPct / 100) * Math.max(0, (side * (s.t1 - entry)) / entry);
+      let first = Math.min(1, (recovery * entry) / s.t1);
+      if (1 - first <= 0.01) first = 1;
+      pos = { side, entry, stop, t1: s.t1, t2: s.t2, first, remaining: 1, realized: 0, entryIndex: i, until: i + holdBars, mult };
+      manage(i, true);
+      break;
+    }
+  }
+  if (pos) {
+    sell((pos as { remaining: number }).remaining, c[c.length - 1].close, 0);
+    finish(c.length - 1, "still open");
+  }
+  return trades;
+}
+
 /** Momentum filters: skip a trade whose momentum size would be below this. */
 export const SKIP_AGAINST = MOMENTUM_SKIP_LEVELS.against; // MACD histogram not on the trade's side
 export const SKIP_WEAK_HALF = MOMENTUM_SKIP_LEVELS.half; // weaker than half of the last 200 candles
@@ -310,6 +400,7 @@ export function backtestMarket(
 ): BtTrade[] {
   const hist = macdHistogram(closed);
   if (strategy === "mrc") return simulateMrc(market, closed, hist, minMult, allow, opts.mrcStopPct);
+  if (strategy === "harmonic") return simulateHarmonic(market, closed, hist, minMult, allow);
   return strategy === "divergence"
     ? simulateDivergence(market, closed, hist, minMult, allow)
     : simulateTrend(market, strategy, closed, hist, minMult, allow);
