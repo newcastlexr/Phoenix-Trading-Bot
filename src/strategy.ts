@@ -4,7 +4,7 @@ import { findRetestFib } from "./indicators/retestFib.js";
 import { closedCandles, computeSupertrend, intervalSeconds, latestFlip } from "./indicators/supertrend.js";
 import { computeUtBot } from "./indicators/utbot.js";
 import { computeMrc, type MrcPoint } from "./indicators/mrc.js";
-import { findPivots, harmonicSetups, type HarmonicSetup, type Swing } from "./indicators/harmonic.js";
+import { runHpf, HPF_DEFAULTS, HPF_PATTERNS, type HpfMatch, type HpfSettings } from "./indicators/hpf.js";
 import { computeFibLevels } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
 import { config } from "./config.js";
@@ -380,61 +380,79 @@ export function evaluateMrcEntry(market: string, candles: Candle[], currentPrice
   };
 }
 
-/** The harmonic settings, as the detector takes them. */
-export function harmonicOpts() {
+/** The engine's settings: the indicator's defaults, with HARMONIC_* overrides. */
+export function hpfSettings(): HpfSettings {
   const h = config.strategy.harmonic;
-  return { tolerance: h.tolerancePct / 100, minScore: h.minScore, types: h.types, target1: h.target1, target2: h.target2, maxWait: h.maxWait };
-}
-
-/** Pivots for every HARMONIC_PIVOTS strength. */
-export function harmonicPivots(closed: Candle[]): Map<number, Swing[]> {
-  return new Map(config.strategy.harmonic.pivots.map((k) => [k, findPivots(closed, k)]));
-}
-
-const HNAME: Record<string, string> = { gartley: "Gartley", bat: "Bat", butterfly: "Butterfly", crab: "Crab", cypher: "Cypher" };
-
-/** Stop and time limit for a harmonic trade entered at `entry`. */
-export function harmonicExits(s: HarmonicSetup, entry: number, lastIdx: number): { stop: number; holdBars: number } {
-  const dir = s.bull ? 1 : -1;
-  const stop = entry - dir * (config.strategy.harmonic.stopPctOfT1 / 100) * Math.abs(s.t1 - entry);
-  // Pattern length X -> D (D is now), times the time limit.
-  const holdBars = Math.max(1, Math.round(config.strategy.harmonic.timeLimit * (lastIdx + 1 - s.x.idx)));
-  return { stop, holdBars };
+  return {
+    ...HPF_DEFAULTS,
+    zzAtrMultiplier: h.zzAtrMultiplier,
+    zzAtrPeriod: h.zzAtrPeriod,
+    zzMaxPeriod: h.zzMaxPeriod,
+    zzMinPeriod: h.zzMinPeriod,
+    barsAnalyzed: h.barsAnalyzed,
+    slackRange: h.slackRange,
+    slackSingular: h.slackSingular,
+    puristPrz: h.puristPrz,
+    show: HPF_PATTERNS.filter((n) => h.patterns.includes(n.toLowerCase())),
+  };
 }
 
 /**
- * Harmonic entry: an armed X-A-B-C setup (see indicators/harmonic.ts) and
- * the live price reaching its projected D -- long at a bullish D, short at
- * a bearish one. Two take-profits (HARMONIC_TARGET1/2 of the A-to-D move),
- * stop HARMONIC_STOP_PCT_OF_T1 % of the way to target 1 beyond entry, and a
- * time limit. One trade per pattern (signalTime = point C).
+ * Emerging patterns as the indicator shows them at the close of candle
+ * `lastIdx`: the engine runs on the last 999 finished candles plus a flat
+ * "forming" candle (the indicator always includes the live bar; a flat one
+ * changes nothing), exactly the same way live and in the backtest.
+ */
+export function harmonicSetupsAt(closed: Candle[], lastIdx: number): HpfMatch[] {
+  const from = Math.max(0, lastIdx - 998);
+  const last = closed[lastIdx];
+  const flat = { time: last.time + intervalSeconds(config.candleInterval), open: last.close, high: last.close, low: last.close, close: last.close, volume: 0 };
+  const r = runHpf([...closed.slice(from, lastIdx + 1), flat], hpfSettings(), from);
+  return config.strategy.harmonic.oneAhead ? [...r.projections, ...r.oneAhead] : r.projections;
+}
+
+/** Targets and time limit for a harmonic trade entered at `entry` (D = entry). */
+export function harmonicExits(m: HpfMatch, entry: number, lastIdx: number): { stop: number; t1: number; t2: number; holdBars: number } {
+  const h = config.strategy.harmonic;
+  const dir = m.bullish ? 1 : -1;
+  const ad = Math.abs(m.a - entry);
+  const holdBars = Math.max(1, Math.round(h.timeLimit * (lastIdx + 1 - m.xIndex)));
+  return { stop: m.farD, t1: entry + dir * h.target1 * ad, t2: entry + dir * h.target2 * ad, holdBars };
+}
+
+/** Did price reach the pattern's zone (and not already blow through its far edge)? */
+export function harmonicTriggered(m: HpfMatch, price: number): boolean {
+  return m.bullish ? price <= m.nearD && price > m.farD : price >= m.nearD && price < m.farD;
+}
+
+/**
+ * Harmonic entry (XoRonX engine): an emerging pattern whose PRZ the live
+ * price has just reached -- long at a bullish one, short at a bearish one.
+ * Stop at the PRZ's far edge, two take-profits at HARMONIC_TARGET1/2 of the
+ * A-to-D move, time limit HARMONIC_TIME_LIMIT pattern lengths. One trade
+ * per pattern (signalTime = point C).
  */
 export function evaluateHarmonicEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
   const closed = closedCandles(candles, config.candleInterval);
-  if (closed.length < 100) return { market, action: "hold", reason: `Harmonic needs 100+ finished ${config.candleInterval} candles` };
+  if (closed.length < 200) return { market, action: "hold", reason: `Harmonic needs 200+ finished ${config.candleInterval} candles` };
   const lastIdx = closed.length - 1;
-  const setups = harmonicSetups(closed, lastIdx, harmonicPivots(closed), harmonicOpts());
-  if (setups.length === 0) return { market, action: "hold", reason: "Harmonic: no pattern waiting for its D" };
-  const s = setups.find((x) => (x.bull ? currentPrice <= x.d : currentPrice >= x.d));
-  if (!s) {
-    const w = setups[0];
-    return {
-      market,
-      action: "hold",
-      reason: `Harmonic: ${w.bull ? "bullish" : "bearish"} ${HNAME[w.type]} (score ${w.score.toFixed(0)}) waiting for D at ${px(w.d)}; price ${px(currentPrice)}`,
-    };
+  const setups = harmonicSetupsAt(closed, lastIdx);
+  if (setups.length === 0) return { market, action: "hold", reason: "Harmonic: no emerging pattern" };
+  const m = setups.find((x) => harmonicTriggered(x, currentPrice));
+  if (!m) {
+    const w = [...setups].sort((p, q) => Math.abs(p.nearD - currentPrice) - Math.abs(q.nearD - currentPrice))[0];
+    return { market, action: "hold", reason: `Harmonic: ${w.bullish ? "bullish" : "bearish"} ${w.pattern} emerging -- zone ${px(w.nearD)} to ${px(w.farD)}; price ${px(currentPrice)}` };
   }
-  const { stop, holdBars } = harmonicExits(s, currentPrice, lastIdx);
-  const sec = intervalSeconds(config.candleInterval);
+  const { stop, t1, t2, holdBars } = harmonicExits(m, currentPrice, lastIdx);
   return {
     market,
-    action: s.bull ? "enter_long" : "enter_short",
+    action: m.bullish ? "enter_long" : "enter_short",
     strategy: "harmonic",
-    signalTime: closed[s.c.idx].time,
-    reason: `Harmonic ${s.bull ? "bullish" : "bearish"} ${HNAME[s.type]} (${config.candleInterval}, swings of ${s.k}, score ${s.score.toFixed(0)}): X ${px(s.x.price)} A ${px(s.a.price)} B ${px(s.b.price)} C ${px(s.c.price)} -> price reached D ${px(s.d)}. Targets ${px(s.t1)} / ${px(s.t2)}, stop ${px(stop)}, closes after ${holdBars} candles if not done`,
+    signalTime: closed[m.cIndex].time,
+    reason: `Harmonic ${m.bullish ? "bullish" : "bearish"} ${m.pattern} (${config.candleInterval}): X ${px(m.x)} A ${px(m.a)} B ${px(m.b)} C ${px(m.c)} -> price reached the zone ${px(m.nearD)} to ${px(m.farD)}. Targets ${px(t1)} / ${px(t2)}, stop at the zone's far edge ${px(stop)}, closes after ${holdBars} candles if not done`,
     stopLossPrice: stop,
-    partialTakeProfitPrice: s.t1,
-    finalTakeProfitPrice: s.t2,
-    maxHoldMs: holdBars * sec * 1000,
+    partialTakeProfitPrice: t1,
+    finalTakeProfitPrice: t2,
+    maxHoldMs: holdBars * intervalSeconds(config.candleInterval) * 1000,
   };
 }

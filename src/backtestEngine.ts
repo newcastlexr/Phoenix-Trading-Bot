@@ -3,8 +3,8 @@ import { config, candlesNeeded } from "./config.js";
 import { computeUtBot } from "./indicators/utbot.js";
 import { computeSupertrend } from "./indicators/supertrend.js";
 import { macdHistogram, momentumMultiplier, MOMENTUM_SKIP_LEVELS } from "./indicators/macd.js";
-import { evaluateEntry, harmonicExits, harmonicOpts, harmonicPivots, mrcChannel, reevaluatePosition } from "./strategy.js";
-import { harmonicSetups } from "./indicators/harmonic.js";
+import { evaluateEntry, harmonicExits, harmonicSetupsAt, harmonicTriggered, mrcChannel, reevaluatePosition } from "./strategy.js";
+import type { HpfMatch } from "./indicators/hpf.js";
 
 /**
  * Replays the bot's strategies over FINISHED candles, the way the live bot
@@ -291,23 +291,34 @@ function simulateMrc(market: string, c: Candle[], hist: number[], minMult: numbe
   return trades;
 }
 
+// The engine re-runs on every candle (as live), so its results are cached
+// per candle list -- the backtest replays the same candles several times.
+const hpfCache = new WeakMap<Candle[], Map<string, HpfMatch[]>>();
+function setupsCached(c: Candle[], lastIdx: number): HpfMatch[] {
+  let m = hpfCache.get(c);
+  if (!m) hpfCache.set(c, (m = new Map()));
+  const key = `${config.candleInterval}:${JSON.stringify(config.strategy.harmonic)}:${lastIdx}`;
+  let v = m.get(key);
+  if (!v) m.set(key, (v = harmonicSetupsAt(c, lastIdx)));
+  return v;
+}
+
 /**
- * Harmonic patterns, as the live bot trades them: setups armed at the close
- * of candle i-1 (same detector, indicators/harmonic.ts); during candle i a
- * touch of the projected D opens the trade (at D, or the open on a gap).
- * Exits: stop first (worst case), then target 1 (the owner's first-stage
- * rule: collateral + PROFIT_SHARE_AT_PARTIAL_PCT of the profit) and target 2
- * (limit orders, maker fee), or the time limit (closed at that candle's
- * open). On the entry candle: stopped if it reached the stop, targets only
- * if it CLOSED past them.
+ * Harmonic patterns (XoRonX engine), as the live bot trades them: emerging
+ * patterns at the close of candle i-1; during candle i, price reaching the
+ * zone (nearD) opens the trade (at nearD, or the open on a gap; skipped if
+ * already past the zone's far edge). Exits: stop at the far edge first
+ * (worst case), then target 1 (the owner's first-stage rule: collateral +
+ * PROFIT_SHARE_AT_PARTIAL_PCT of the profit) and target 2 (limit orders,
+ * maker fee), or the time limit (closed at that candle's open). On the
+ * entry candle: stopped if it reached the stop, targets only if it CLOSED
+ * past them.
  */
 function simulateHarmonic(market: string, c: Candle[], hist: number[], minMult: number, allow: Allow): BtTrade[] {
   const trades: BtTrade[] = [];
   const taker = takerFee();
   const maker = makerFee();
   const perNotional = marginPerNotional();
-  const pivots = harmonicPivots(c);
-  const opts = harmonicOpts();
   const used = new Set<number>();
   let lastExit = -1;
   let pos: {
@@ -325,7 +336,6 @@ function simulateHarmonic(market: string, c: Candle[], hist: number[], minMult: 
     pos = null;
     lastExit = i;
   };
-  // Stop, then targets, for candle i; `closeOnly`: entry candle (targets only if it closed past them).
   const manage = (i: number, closeOnly: boolean) => {
     const p = pos!;
     const k = c[i];
@@ -342,7 +352,7 @@ function simulateHarmonic(market: string, c: Candle[], hist: number[], minMult: 
     if (p.remaining <= 1e-9) finish(i, "take-profit");
   };
 
-  for (let i = 100; i < c.length; i++) { // the live rule needs 100 finished candles
+  for (let i = 200; i < c.length; i++) { // the live rule needs 200 finished candles
     if (pos) {
       const p = pos as { until: number; remaining: number };
       if (i >= p.until) {
@@ -355,20 +365,21 @@ function simulateHarmonic(market: string, c: Candle[], hist: number[], minMult: 
     }
     if (i === lastExit) continue;
     const k = c[i];
-    for (const s of harmonicSetups(c, i - 1, pivots, opts)) {
-      if (used.has(s.c.idx)) continue;
-      if (s.bull ? k.low > s.d : k.high < s.d) continue;
-      used.add(s.c.idx);
-      const side: 1 | -1 = s.bull ? 1 : -1;
-      const entry = s.bull ? Math.min(k.open, s.d) : Math.max(k.open, s.d);
-      const { stop, holdBars } = harmonicExits(s, entry, i - 1);
+    for (const m of setupsCached(c, i - 1)) {
+      if (used.has(m.cIndex)) continue;
+      const touched = m.bullish ? k.low <= m.nearD : k.high >= m.nearD;
+      if (!touched) continue;
+      const entry = m.bullish ? Math.min(k.open, m.nearD) : Math.max(k.open, m.nearD);
+      if (!harmonicTriggered(m, entry)) continue; // gapped past the zone's far edge
+      used.add(m.cIndex);
+      const side: 1 | -1 = m.bullish ? 1 : -1;
+      const { stop, t1, t2, holdBars } = harmonicExits(m, entry, i - 1);
       const mult = momentumMultiplier(hist, i - 1, side);
       if (stopPastLiquidation(entry, stop) || mult < minMult || !allow(i - 1, side)) break;
-      if (side * (s.t1 - entry) <= 0) break; // gapped past target 1 already
-      const recovery = perNotional + (config.risk.profitShareAtPartialPct / 100) * Math.max(0, (side * (s.t1 - entry)) / entry);
-      let first = Math.min(1, (recovery * entry) / s.t1);
+      const recovery = perNotional + (config.risk.profitShareAtPartialPct / 100) * Math.max(0, (side * (t1 - entry)) / entry);
+      let first = Math.min(1, (recovery * entry) / t1);
       if (1 - first <= 0.01) first = 1;
-      pos = { side, entry, stop, t1: s.t1, t2: s.t2, first, remaining: 1, realized: 0, entryIndex: i, until: i + holdBars, mult };
+      pos = { side, entry, stop, t1, t2, first, remaining: 1, realized: 0, entryIndex: i, until: i + holdBars, mult };
       manage(i, true);
       break;
     }

@@ -144,29 +144,30 @@ export const config = {
       tfMultiple: numEnv("VSTOP_TF_MULTIPLE", 3),
       timeframe: strEnv("VSTOP_TIMEFRAME", ""),
     },
-    // Harmonic XABCD patterns (src/indicators/harmonic.ts): once X-A-B-C fit
-    // a pattern, wait for price to reach the projected D, then trade the
-    // reversal. Targets are fractions of the A-to-D move measured from D;
-    // stop = HARMONIC_STOP_PCT_OF_T1 % of the entry-to-target-1 distance,
-    // beyond entry; closed if still open after HARMONIC_TIME_LIMIT pattern
-    // lengths (X to D). Defaults follow the owner's reees indicator settings.
+    // Harmonic XABCD patterns, found by the XoRonX "Harmonic Pattern Finder
+    // V3" engine (src/indicators/hpf.ts, its default settings). When it shows
+    // an EMERGING pattern (X-A-B-C done, D's zone -- the PRZ -- drawn ahead),
+    // the bot trades the reversal the moment price reaches the zone. Stop:
+    // the zone's far edge (the script's "PRZ stop"). Targets: fractions of
+    // the A-to-D move from the entry (the owner's reees settings). Closed if
+    // still open after HARMONIC_TIME_LIMIT pattern lengths (X to D).
     harmonic: {
-      pivots: strEnv("HARMONIC_PIVOTS", "5,10")
+      patterns: strEnv("HARMONIC_PATTERNS", "Bat,Butterfly,Shark,Cypher,Crab,Deep Crab,Gartley")
         .split(",")
-        .map((x) => Math.round(Number(x)))
-        .filter((x) => x >= 2 && x <= 50),
-      tolerancePct: numEnv("HARMONIC_TOLERANCE_PCT", 15),
-      minScore: numEnv("HARMONIC_MIN_SCORE", 90),
-      types: strEnv("HARMONIC_PATTERNS", "gartley,bat,butterfly,crab,cypher")
-        .toLowerCase()
-        .split(",")
-        .map((x) => x.trim())
-        .filter((x): x is "gartley" | "bat" | "butterfly" | "crab" | "cypher" => ["gartley", "bat", "butterfly", "crab", "cypher"].includes(x)),
+        .map((x) => x.trim().toLowerCase())
+        .filter(Boolean),
+      zzAtrMultiplier: numEnv("HARMONIC_ZZ_ATR_MULT", 2.0),
+      zzAtrPeriod: numEnv("HARMONIC_ZZ_ATR_PERIOD", 50),
+      zzMaxPeriod: numEnv("HARMONIC_ZZ_MAX_PERIOD", 10),
+      zzMinPeriod: numEnv("HARMONIC_ZZ_MIN_PERIOD", 3),
+      barsAnalyzed: numEnv("HARMONIC_BARS_PER_PATTERN", 300),
+      slackRange: numEnv("HARMONIC_SLACK_RANGE", 0.05),
+      slackSingular: numEnv("HARMONIC_SLACK_SINGLE", 0.1),
+      puristPrz: strEnv("HARMONIC_PURIST_PRZ", "false").toLowerCase() === "true",
+      oneAhead: strEnv("HARMONIC_ONE_AHEAD", "false").toLowerCase() === "true",
       target1: numEnv("HARMONIC_TARGET1", 0.618),
       target2: numEnv("HARMONIC_TARGET2", 1.272),
-      stopPctOfT1: numEnv("HARMONIC_STOP_PCT_OF_T1", 75),
       timeLimit: numEnv("HARMONIC_TIME_LIMIT", 3),
-      maxWait: numEnv("HARMONIC_MAX_WAIT", 1.5),
     },
     // Momentum filter (MACD 12/26/9): listed strategies skip entries whose
     // MACD momentum is weak -- the backtest's "skip" lines, live. Level
@@ -291,7 +292,8 @@ export function candlesNeeded(): number {
   if (s.strategies.includes("supertrend")) n = Math.max(n, s.supertrendAtrLength + 100);
   // The channel's smoothing needs ~2x its length to match TradingView's to 0.01%.
   if (s.strategies.includes("mrc")) n = Math.max(n, 2 * s.mrc.length + 100);
-  if (s.strategies.includes("harmonic")) n = Math.max(n, 500);
+  // The harmonic engine analyzes the last 1000 candles, like the indicator.
+  if (s.strategies.includes("harmonic")) n = Math.max(n, 1000);
   return Math.ceil(n);
 }
 

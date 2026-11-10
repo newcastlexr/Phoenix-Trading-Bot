@@ -10,7 +10,7 @@ import { notifyDiscord } from "./notify/discord.js";
 // Change this to have the bot run the backtest once more after the next
 // deploy. A marker file on the persistent disk (~/.vulcan) records that this
 // run was posted, so ordinary restarts don't repeat it.
-const BACKTEST_RUN_ID = "2026-11-09-harmonic";
+const BACKTEST_RUN_ID = "2026-11-09-hpf";
 
 /** Discord allows 2,000 characters per message; leave room for the code block. */
 function discordChunks(text: string, limit = 1900): string[] {

@@ -50,7 +50,7 @@ function settingsLabel(s: BtStrategy): string {
   if (s === "supertrend") return `ATR ${c.supertrendAtrLength} x ${c.supertrendMultiplier}, safety stop ${c.supertrendStopAtr} ATR`;
   if (s === "harmonic") {
     const h = c.harmonic;
-    return `${h.types.join("/")}, swings of ${h.pivots.join(" & ")} candles, ratio miss <= ${h.tolerancePct}%, score >= ${h.minScore}; targets ${h.target1} / ${h.target2} of AD, stop ${h.stopPctOfT1}% of the way to target 1, time limit ${h.timeLimit}x pattern length`;
+    return `XoRonX engine, ATR zigzag ${h.zzAtrMultiplier}x${h.zzAtrPeriod}; enter at the PRZ, stop at its far edge, targets ${h.target1} / ${h.target2} of AD, time limit ${h.timeLimit}x pattern length`;
   }
   if (s === "mrc") {
     return `${mrcLabel()}; enter at the outer lines, take profit at the inner lines, stop ${c.mrc.stopPct}%; needs ${2 * c.mrc.length} candles of warm-up`;
