@@ -85,17 +85,19 @@ export interface HtfCandle extends Candle {
 
 /**
  * Builds higher-timeframe candles from FINISHED lower-timeframe ones,
- * aligned to midnight UTC like TradingView's intraday bars for 24/7
- * markets. Only completed higher-timeframe candles are returned -- the
+ * aligned to midnight UTC like TradingView's bars for 24/7 markets
+ * (weeks: Monday 00:00 UTC). Only completed higher-timeframe candles are returned -- the
  * indicator's default (non-repainting) mode only ever uses those.
  */
 export function aggregateCandles(closed: Candle[], baseSec: number, htfSec: number): HtfCandle[] {
   if (closed.length === 0) return [];
   const lastEnd = closed[closed.length - 1].time + baseSec;
+  // Weeks start on Monday 00:00 UTC like TradingView's (Unix time 0 was a Thursday).
+  const offset = htfSec % 604800 === 0 ? 4 * 86400 : 0;
   const out: HtfCandle[] = [];
   let cur: HtfCandle | null = null;
   for (const c of closed) {
-    const start = Math.floor(c.time / htfSec) * htfSec;
+    const start = Math.floor((c.time - offset) / htfSec) * htfSec + offset;
     if (!cur || cur.time !== start) {
       if (cur) out.push(cur);
       cur = { time: start, end: start + htfSec, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume };

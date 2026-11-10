@@ -59,8 +59,14 @@ settings, the best 5 in the tuning period with their check results, the
 "steadiest" combination (best average with its one-step neighbours, least
 likely to be luck), and how many of the top 10 stayed profitable in the
 check period. The bot runs it once after a deploy (per `OPTIMIZE_RUN_ID` in
-`src/autoBacktest.ts`) and posts it to Discord. Price source stays
-`MRC_SOURCE`.
+`src/autoBacktest.ts`, arguments `OPTIMIZE_ARGS`) and posts it to Discord.
+Price source stays `MRC_SOURCE`. `--focus` (e.g. `node dist/optimize.js 1h
+--focus`) searches a finer grid (outer 3-5, inner 0.25-0.75, lengths
+75-250, stops 4-8%) and then tries the Volatility Stop trend filter on daily
+and weekly candles (lengths 10-50, ATR x2/x3) on the 5 best settings,
+compared with the same stretch without it, in both periods. Weekly candles
+start Monday 00:00 UTC like TradingView's, and the filter is built from
+Phoenix daily candles (live and in the backtest).
 
 ### Render start command
 

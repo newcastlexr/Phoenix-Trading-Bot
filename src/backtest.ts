@@ -20,7 +20,7 @@ import { VulcanClient } from "./execution/vulcanClient.js";
 import { closedCandles, intervalSeconds as intervalSecondsOf } from "./indicators/supertrend.js";
 import { config, intervalFor } from "./config.js";
 import { mrcLabel } from "./strategy.js";
-import { vstopLabel, vstopMinBars, vstopTrendSeries, vstopTimeframeSec } from "./vstopFilter.js";
+import { vstopBaseInterval, vstopLabel, vstopMinBars, vstopTrendSeriesFromBase, vstopTimeframeSec } from "./vstopFilter.js";
 import { timeframeLabel } from "./indicators/vstop.js";
 import {
   backtestMarket,
@@ -148,17 +148,29 @@ async function main() {
       `${config.candleInterval} candles, ${span} (${Math.max(...counts)} candles per market, ${data.length} markets)`,
     ];
 
-    // Volatility Stop trend filter: its trend as of each candle's close, per market.
+    // Volatility Stop trend filter: its trend as of each candle's close, per market,
+    // built from separately loaded candles (e.g. daily for a weekly filter), like live.
     const vstop = new Map<string, Array<boolean | null>>();
     let vstopProblem = "";
+    const baseIv = vstopBaseInterval();
+    let mostHtf = 0;
     for (const { market, candles } of data) {
-      const r = vstopTrendSeries(candles);
-      if ("reason" in r) vstopProblem = r.reason;
-      else if (r.trend.some((t) => t !== null)) vstop.set(market, r.trend);
+      let base: Candle[] | null = null;
+      for (const n of [2000, 1000, 500]) {
+        try {
+          base = closedCandles(await vulcan.getRecentCandles(market, n, baseIv), baseIv);
+          break;
+        } catch {
+          /* try fewer */
+        }
+      }
+      if (!base) continue;
+      mostHtf = Math.max(mostHtf, Math.floor((base.length * intervalSecondsOf(baseIv)) / vstopTimeframeSec()));
+      const trend = vstopTrendSeriesFromBase(candles, base);
+      if (trend.some((t) => t !== null)) vstop.set(market, trend);
     }
-    if (!vstopProblem && vstop.size === 0) {
-      const htfBars = Math.floor((Math.max(...counts) * (intervalSecondsOf(config.candleInterval))) / vstopTimeframeSec());
-      vstopProblem = `not enough history -- it needs ${vstopMinBars()} finished ${timeframeLabel(vstopTimeframeSec())} candles, these ${Math.max(...counts)} ${config.candleInterval} candles make about ${htfBars}`;
+    if (vstop.size === 0) {
+      vstopProblem = `not enough history -- it needs ${vstopMinBars()} finished ${timeframeLabel(vstopTimeframeSec())} candles; Phoenix's ${baseIv} history makes about ${mostHtf}`;
     }
 
     for (const strategy of groupStrategies) {

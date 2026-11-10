@@ -39,7 +39,12 @@ export function vstopMinBars(): number {
   return config.strategy.vstop.length + 10;
 }
 
-/** The coarsest Phoenix candle size that divides the higher timeframe (3h -> 1h, 12h -> 4h). */
+/** The Phoenix candle size the filter is built from, for a strategy on `chartInterval`. */
+export function vstopBaseInterval(chartInterval: string = config.candleInterval): string {
+  return baseIntervalFor(vstopTimeframeSec(chartInterval));
+}
+
+/** The coarsest Phoenix candle size that divides the higher timeframe (3h -> 1h, 12h -> 4h, 1w -> 1d). */
 function baseIntervalFor(htfSec: number): string {
   return PHOENIX_INTERVALS.find((iv) => htfSec % intervalSeconds(iv) === 0) ?? "1m";
 }
@@ -101,6 +106,29 @@ export async function vstopTrend(
   }
   cache.set(key, { until, result });
   return result;
+}
+
+/**
+ * For the backtest, from separately loaded candles of vstopBaseInterval()
+ * (like the live bot -- e.g. daily candles for a weekly filter): the
+ * filter's trend as of the close of each chart candle, null where there
+ * isn't enough history yet.
+ */
+export function vstopTrendSeriesFromBase(chart: Candle[], baseClosed: Candle[], chartInterval: string = config.candleInterval): Array<boolean | null> {
+  const chartSec = intervalSeconds(chartInterval);
+  const htfSec = vstopTimeframeSec(chartInterval);
+  const baseSec = intervalSeconds(baseIntervalFor(htfSec));
+  const htf = toHtf(baseClosed, baseSec, htfSec);
+  const v = config.strategy.vstop;
+  const pts = computeVStop(htf, v.length, v.atrFactor);
+  const trend: Array<boolean | null> = [];
+  let j = 0;
+  for (const k of chart) {
+    const end = k.time + chartSec;
+    while (j < htf.length && htf[j].end <= end) j++;
+    trend.push(j >= vstopMinBars() ? pts[j - 1].trendUp : null);
+  }
+  return trend;
 }
 
 /**

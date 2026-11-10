@@ -12,7 +12,9 @@ import { notifyDiscord } from "./notify/discord.js";
 // run was posted, so ordinary restarts don't repeat it.
 const BACKTEST_RUN_ID = "2026-11-09-forecast";
 // Same idea for the MRC settings optimizer (posted once per id).
-const OPTIMIZE_RUN_ID = "2026-11-10-mrc";
+const OPTIMIZE_RUN_ID = "2026-11-10-mrc-focus";
+// Arguments for this optimizer run (round 2: finer 1h grid + higher-timeframe trend filter).
+const OPTIMIZE_ARGS = ["1h", "--focus"];
 
 /** Discord allows 2,000 characters per message; leave room for the code block. */
 function discordChunks(text: string, limit = 1900): string[] {
@@ -153,7 +155,7 @@ export function runBacktestOnceInBackground(): void {
         );
         const r = await runChild(
           join(dirname(fileURLToPath(import.meta.url)), "optimize.js"),
-          [],
+          OPTIMIZE_ARGS,
           process.env,
         );
         if (r.out) {
