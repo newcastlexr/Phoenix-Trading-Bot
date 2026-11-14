@@ -112,7 +112,7 @@ function findPivots(
  *   ("within 14-21 candles"). From that low, look BACKWARDS in time to the
  *   most recent swing high -- the peak the final drop into the low started
  *   from, which in a downtrend is also the lowest of the highs. That's the
- *   1. Targets are the 1.382 / 2.272 extensions above the 1.
+ *   1. Targets are the -FIB_TP1 / -FIB_TP2 levels beyond the 1 (strategy.ts).
  *
  *   Bearish: mirrored -- 0 at the highest high in the window, 1 at the most
  *   recent swing low before it, extensions below the 1.

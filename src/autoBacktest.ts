@@ -10,7 +10,7 @@ import { notifyDiscord } from "./notify/discord.js";
 // Change this to have the bot run the backtest once more after the next
 // deploy. A marker file on the persistent disk (~/.vulcan) records that this
 // run was posted, so ordinary restarts don't repeat it.
-const BACKTEST_RUN_ID = "2026-11-09-forecast";
+const BACKTEST_RUN_ID = "2026-11-14-fib-tp";
 // Same idea for the MRC settings optimizer (posted once per id).
 const OPTIMIZE_RUN_ID = "2026-11-10-mrc-focus";
 // Arguments for this optimizer run (round 2: finer 1h grid + higher-timeframe trend filter).

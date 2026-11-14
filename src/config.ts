@@ -113,6 +113,11 @@ export const config = {
     // "retest" mode: candles a high/low must top to start a swing (the
     // indicator's ZigZag Depth). Needs CANDLE_LOOKBACK >= this to see it all.
     fibSwingDepth: numEnv("FIB_SWING_DEPTH", 150),
+    // The two take-profit levels, as the chart's negative Fib levels: 0.618
+    // = the -0.618 line (1.618 of the swing from the 0), 1.618 = the -1.618
+    // line (2.618). Owner's choice, 2026-11-14 (was -0.382 / -1.272).
+    fibTp1: numEnv("FIB_TP1", 0.618),
+    fibTp2: numEnv("FIB_TP2", 1.618),
     // Mean Reversion Channel (fareidzulkifli). Defaults = the owner's chart
     // settings (the script's own defaults are hlc3 and outer 2.415).
     // Long when price touches the lower outer (white) line S2, short at the

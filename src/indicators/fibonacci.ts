@@ -28,6 +28,14 @@ export function computeFibLevels(zeroPrice: number, onePrice: number): FibLevels
   };
 }
 
+/**
+ * The price at a negative Fib level ("-0.618" -> pass 0.618): that far
+ * beyond the 1, as a share of the 0-to-1 swing.
+ */
+export function fibExtension(zeroPrice: number, onePrice: number, negLevel: number): number {
+  return zeroPrice + (onePrice - zeroPrice) * (1 + negLevel);
+}
+
 /** Buy zone for a bullish retracement: between the 0.382 and 0.618 levels. */
 export function inBullishBuyZone(price: number, fib: FibLevels): boolean {
   const lo = Math.min(fib.p382, fib.p618);

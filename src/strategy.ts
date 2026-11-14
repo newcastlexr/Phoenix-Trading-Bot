@@ -6,7 +6,7 @@ import { computeUtBot } from "./indicators/utbot.js";
 import { computeMrc, type MrcPoint } from "./indicators/mrc.js";
 import { forecastTurns } from "./indicators/forecast.js";
 import { runHpf, HPF_DEFAULTS, HPF_PATTERNS, type HpfMatch, type HpfSettings } from "./indicators/hpf.js";
-import { computeFibLevels } from "./indicators/fibonacci.js";
+import { computeFibLevels, fibExtension } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
 import { config } from "./config.js";
 
@@ -14,8 +14,8 @@ import { config } from "./config.js";
  * Entry logic per the rules: RSI divergence alone is the entry trigger --
  * the bot enters a market position the moment divergence is detected, no
  * waiting for price to retrace into a Fib zone first. Fibonacci levels
- * are used purely to locate where to take profit (the 1.382 "pink" and
- * 2.272 "orange" extension targets below), not to time the entry.
+ * are used purely to locate where to take profit (the -0.618 "pink" and
+ * -1.618 "orange" targets by default, FIB_TP1/FIB_TP2), not to time the entry.
  *
  * Divergence alone isn't enough to trade on, though: this also requires
  * the EARLIER of the two compared pivots to have actually reached oversold
@@ -34,7 +34,7 @@ import { config } from "./config.js";
  * previous anchors (0 = lowest low, 1 = most recent higher low; mirrored
  * for shorts) were designed for the original strategy, which only entered
  * after price retraced into the zone between those two pivots -- so the
- * 1.382/2.272 extension targets were always beyond entry. Entering the
+ * take-profit targets were always beyond entry. Entering the
  * moment divergence appears breaks that: price can already be past both
  * targets. First live case: MORPHO long at $2.4349 with "take-profit"
  * targets of $2.4268 / $2.4280, so any price above $2.4268 -- including
@@ -92,13 +92,21 @@ export function targetsNotBeyondEntry(
  *    level. See indicators/retestFib.ts.
  *  - "peak": 0 at the lowest low within FIB_LOOKBACK_CANDLES, 1 at the
  *    last swing high before it (mirrored for shorts).
- * Targets are the 1.382 / 2.272 extensions beyond the 1 either way.
+ * Targets are the -FIB_TP1 / -FIB_TP2 levels beyond the 1 either way
+ * (default -0.618 / -1.618).
  * `anchors` says where the 0 and 1 landed, for the decision log/Discord.
  */
+function targets(zero: number, one: number): { tp1: number; tp2: number } {
+  return {
+    tp1: fibExtension(zero, one, config.strategy.fibTp1),
+    tp2: fibExtension(zero, one, config.strategy.fibTp2),
+  };
+}
+
 export function drawTakeProfitFib(
   candles: Candle[],
   direction: "bullish" | "bearish"
-): { fib: FibLevels; anchors: string } | null {
+): { fib: FibLevels; anchors: string; tp1: number; tp2: number } | null {
   const bull = direction === "bullish";
   if (config.strategy.fibAnchorMode === "peak") {
     const swing = findFibSwing(candles, config.strategy.fibLookbackCandles, direction);
@@ -107,6 +115,7 @@ export function drawTakeProfitFib(
     const one = bull ? candles[swing.oneIndex].high : candles[swing.oneIndex].low;
     return {
       fib: computeFibLevels(zero, one),
+      ...targets(zero, one),
       anchors: `0 ${px(zero)} (${bull ? "low" : "high"} at ${candleTime(candles, swing.zeroIndex)}), 1 ${px(one)} (last ${bull ? "peak" : "dip"} before it)`,
     };
   }
@@ -114,6 +123,7 @@ export function drawTakeProfitFib(
   if (!r) return null;
   return {
     fib: computeFibLevels(r.zeroPrice, r.onePrice),
+    ...targets(r.zeroPrice, r.onePrice),
     anchors: `0 ${px(r.zeroPrice)} (${bull ? "bottom" : "top"} of structure at ${candleTime(candles, r.zeroIndex)}), 1 ${px(r.onePrice)} (${
       r.oneRetests > 0 ? `most-retested level, ${r.oneStep}/21 of the swing, crossed ${r.oneRetests}x` : "swing start -- no level retested"
     })`,
@@ -136,8 +146,8 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
   if (divergence.type === "bullish") {
     const drawn = drawTakeProfitFib(candles, "bullish");
     if (!drawn) return { market, action: "hold", reason: "Bullish divergence but no price structure to draw the Fib on" };
-    const { fib, anchors } = drawn;
-    const badTargets = targetsNotBeyondEntry("long", currentPrice, fib.neg382, fib.neg1272);
+    const { anchors, tp1, tp2 } = drawn;
+    const badTargets = targetsNotBeyondEntry("long", currentPrice, tp1, tp2);
     if (badTargets) return { market, action: "hold", reason: `Bullish divergence, but ${badTargets}` };
     const stopLossPrice = computeStopLossPrice(currentPrice, "long");
     return {
@@ -145,19 +155,19 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
       action: "enter_long",
       reason: `${describeDivergence(candles, divergence)}. Fib: ${anchors} -- entering immediately`,
       stopLossPrice,
-      // Partial exit at the 1.382 extension ("pink"), final exit at the
-      // 2.272 extension ("orange") -- see main.ts for how much is sold at
+      // Partial exit at the -FIB_TP1 level ("pink"), final exit at the
+      // -FIB_TP2 level ("orange") -- see main.ts for how much is sold at
       // each stage.
-      partialTakeProfitPrice: fib.neg382,
-      finalTakeProfitPrice: fib.neg1272,
+      partialTakeProfitPrice: tp1,
+      finalTakeProfitPrice: tp2,
     };
   }
 
   // bearish
   const drawn = drawTakeProfitFib(candles, "bearish");
   if (!drawn) return { market, action: "hold", reason: "Bearish divergence but no price structure to draw the Fib on" };
-  const { fib, anchors } = drawn;
-  const badTargets = targetsNotBeyondEntry("short", currentPrice, fib.neg382, fib.neg1272);
+  const { anchors, tp1, tp2 } = drawn;
+  const badTargets = targetsNotBeyondEntry("short", currentPrice, tp1, tp2);
   if (badTargets) return { market, action: "hold", reason: `Bearish divergence, but ${badTargets}` };
   const stopLossPrice = computeStopLossPrice(currentPrice, "short");
   return {
@@ -165,8 +175,8 @@ export function evaluateEntry(market: string, candles: Candle[], currentPrice: n
     action: "enter_short",
     reason: `${describeDivergence(candles, divergence)}. Fib: ${anchors} -- entering immediately`,
     stopLossPrice,
-    partialTakeProfitPrice: fib.neg382,
-    finalTakeProfitPrice: fib.neg1272,
+    partialTakeProfitPrice: tp1,
+    finalTakeProfitPrice: tp2,
   };
 }
 
