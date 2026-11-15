@@ -19,7 +19,7 @@ const OPTIMIZE_RUN_ID = "2026-11-10-mrc-focus";
 const OPTIMIZE_ARGS = ["1h", "--focus"];
 // Supertrend riding the Volatility Stop: timeframe / Length / ATR sweep plus
 // the take-profit scenario (posted once per id). Args: chart interval, TP %.
-const SWEEP_RUN_ID = "2026-11-14-vstop-sweep";
+const SWEEP_RUN_ID = "2026-11-14-vstop-sweep-2";
 const SWEEP_ARGS = ["1h", "5"];
 
 /**

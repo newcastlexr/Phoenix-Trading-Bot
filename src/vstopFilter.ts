@@ -114,10 +114,15 @@ export async function vstopTrend(
  * filter's trend as of the close of each chart candle, null where there
  * isn't enough history yet.
  */
-export function vstopTrendSeriesFromBase(chart: Candle[], baseClosed: Candle[], chartInterval: string = config.candleInterval): Array<boolean | null> {
+export function vstopTrendSeriesFromBase(
+  chart: Candle[],
+  baseClosed: Candle[],
+  chartInterval: string = config.candleInterval,
+  baseInterval?: string
+): Array<boolean | null> {
   const chartSec = intervalSeconds(chartInterval);
   const htfSec = vstopTimeframeSec(chartInterval);
-  const baseSec = intervalSeconds(baseIntervalFor(htfSec));
+  const baseSec = intervalSeconds(baseInterval ?? baseIntervalFor(htfSec));
   const htf = toHtf(baseClosed, baseSec, htfSec);
   const v = config.strategy.vstop;
   const pts = computeVStop(htf, v.length, v.atrFactor);

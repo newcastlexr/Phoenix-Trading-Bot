@@ -157,6 +157,10 @@ export const config = {
       // VSTOP_EXIT_STOP_PCT% from entry replaces their ATR safety stop.
       exit: parseFilterStrategies(strEnv("VSTOP_EXIT", "")).filter((x) => x === "supertrend" || x === "utbot" || x === "forecast"),
       exitStopPct: numEnv("VSTOP_EXIT_STOP_PCT", 8),
+      // Optional take-profit for those trades: the whole position closes
+      // this % from entry (a real order on Phoenix); 0 = off, ride the line.
+      // After it fills, the next flip WITH the trend opens a new trade.
+      exitTpPct: numEnv("VSTOP_EXIT_TP_PCT", 0),
     },
     // Harmonic XABCD patterns, found by the XoRonX "Harmonic Pattern Finder
     // V3" engine (src/indicators/hpf.ts, its default settings). When it shows

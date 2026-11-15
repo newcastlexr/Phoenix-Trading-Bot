@@ -272,12 +272,13 @@ async function main() {
         // VSTOP_EXIT: ride the Volatility Stop instead of the strategy's own exits.
         if ((config.strategy.vstop.exit as string[]).includes(strategy)) {
           const mine = config.strategy.vstop.exitStopPct;
+          const tpPct = config.strategy.vstop.exitTpPct;
           const ride = (pct: number) =>
             data
               .filter(({ market }) => vstop.has(market))
               .flatMap(({ market, candles }) => {
                 const t = vstop.get(market)!;
-                return backtestMarket(market, candles, strategy, 0, (i) => t[i] !== null, { vstopExit: { trend: t, stopPct: pct } });
+                return backtestMarket(market, candles, strategy, 0, (i) => t[i] !== null, { vstopExit: { trend: t, stopPct: pct, ...(tpPct > 0 ? { tpPct, tpFraction: 1 } : {}) } });
               });
           const hold = (ts: BtTrade[]) => {
             const done = ts.filter((t) => t.exit !== "still open");
@@ -286,7 +287,7 @@ async function main() {
             return `, average hold ${avgH >= 48 ? `${(avgH / 24).toFixed(1)} days` : `${avgH.toFixed(0)} hours`}`;
           };
           const sizes = [...new Set([4, 6, 8, mine])].sort((a, b) => a - b);
-          out.push(`  Riding the ${vstopLabel()} instead of ${strategy}'s own exits (VSTOP_EXIT) -- enter on the ${strategy} flip WITH its trend, exit on a finished candle closing past the line:`);
+          out.push(`  Riding the ${vstopLabel()} instead of ${strategy}'s own exits (VSTOP_EXIT) -- enter on the ${strategy} flip WITH its trend, exit on a finished candle closing past the line${tpPct > 0 ? ` or at the +${tpPct}% take-profit` : ""}:`);
           const results: Array<{ pct: number; s: BtSummary }> = [];
           for (const pct of sizes) {
             const name = `  ${pct}% stop${pct === mine ? " (yours)" : ""}:`.padEnd(20);

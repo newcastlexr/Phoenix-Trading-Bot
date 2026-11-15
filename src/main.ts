@@ -131,7 +131,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       // entry, or here for positions that predate this / whose placement
       // failed). Phoenix runs the exits; reconcilePositions() notices fills.
       // Supertrend positions have no take-profit -- they exit on the flip.
-      if (!pos.nativeTakeProfit && !isTrendStrategy(pos.strategy)) {
+      if (!pos.nativeTakeProfit && (!isTrendStrategy(pos.strategy) || pos.partialTakeProfitPrice !== undefined)) {
         const live = livePositions.find((p) => p.market === pos.market && p.side === pos.side);
         const outcome = await placeNativeTakeProfits(vulcan, pos, currentPrice, live);
         if (outcome === "closed") continue;
@@ -352,7 +352,10 @@ async function runCycleInner(vulcan: VulcanClient) {
             // VSTOP_EXIT: hold until the line is crossed; a fixed % stop replaces the ATR safety stop.
             if (ridesLine) {
               const pct = config.strategy.vstop.exitStopPct;
-              d = { ...d, stopLossPrice: currentPrice * (1 - ((long ? 1 : -1) * pct) / 100) };
+              const tpPct = config.strategy.vstop.exitTpPct;
+              const tp = tpPct > 0 ? currentPrice * (1 + ((long ? 1 : -1) * tpPct) / 100) : undefined;
+              // One target (like MRC): partial = final = the whole position.
+              d = { ...d, stopLossPrice: currentPrice * (1 - ((long ? 1 : -1) * pct) / 100), partialTakeProfitPrice: tp, finalTakeProfitPrice: tp };
             }
           }
         }
@@ -407,7 +410,11 @@ async function runCycleInner(vulcan: VulcanClient) {
       void notifyDiscord(
         `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${marginForNotional(sizing.sizeUsd!).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
           (config.strategy.vstop.exit as string[]).includes(decision.strategy ?? "")
-            ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.vstop.exitStopPct}% from entry), no take-profit -- holds until a finished candle closes past the ${vstopLabel(intervalFor(decision.strategy!))} line`
+            ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.vstop.exitStopPct}% from entry), ${
+                decision.finalTakeProfitPrice !== undefined
+                  ? `take-profit $${+decision.finalTakeProfitPrice.toPrecision(6)} (${config.strategy.vstop.exitTpPct}% from entry)`
+                  : "no take-profit"
+              } -- otherwise holds until a finished candle closes past the ${vstopLabel(intervalFor(decision.strategy!))} line`
             : isTrendStrategy(decision.strategy)
             ? `safety stop $${+decision.stopLossPrice!.toPrecision(6)} (${decision.strategy === "utbot" ? `${config.strategy.utbotStopAtr} ATR past the UT Bot trailing stop` : decision.strategy === "forecast" ? `${config.strategy.forecast.stopPct}% from entry` : `${config.strategy.supertrendStopAtr} ATR past the Supertrend line`}), no take-profit -- exits on the opposite signal`
             : decision.strategy === "mrc"

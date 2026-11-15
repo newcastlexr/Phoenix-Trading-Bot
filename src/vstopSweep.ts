@@ -19,7 +19,9 @@ const CHART = args[0] && /^\d+[mhdw]$/.test(args[0]) ? args.shift()! : "1h";
 const TP_PCT = args[0] && /^\d+(\.\d+)?$/.test(args[0]) ? Number(args.shift()) : 5;
 const MARKETS = args.length ? args.flatMap((a) => a.split(",")).filter(Boolean) : config.markets;
 
-const TIMEFRAMES = ["4h", "8h", "12h", "1d", "2d", "3d", "1w"];
+const TIMEFRAMES = ["4h", "8h", "12h", "1d", "1d*", "2d", "2d*", "3d", "1w"];
+/** "1d*" = the same timeframe, but built by the bot from Phoenix's 4h candles instead of its own daily ones */
+const real = (tf: string) => tf.replace("*", "");
 const LENGTHS = [10, 20, 30, 50];
 const FACTORS = [2, 3];
 /** a setting that only has enough history in the last 60% of the candles isn't compared */
@@ -71,13 +73,14 @@ async function main() {
 
   const saved = config.strategy.vstop;
   const seriesFor = (s: Setting) => {
-    config.strategy.vstop = { ...saved, timeframe: s.tf, length: s.length, atrFactor: s.factor };
-    const htfDivisibleBy4h = intervalSeconds(s.tf) % intervalSeconds("4h") === 0 && intervalSeconds(s.tf) % intervalSeconds("1d") !== 0;
+    const tf = real(s.tf);
+    config.strategy.vstop = { ...saved, timeframe: tf, length: s.length, atrFactor: s.factor };
+    const from4h = s.tf.endsWith("*") || (intervalSeconds(tf) % intervalSeconds("4h") === 0 && intervalSeconds(tf) % intervalSeconds("1d") !== 0);
     const out = new Map<string, Array<boolean | null>>();
     for (const d of data) {
-      const base = htfDivisibleBy4h ? d.h4 : d.d1;
+      const base = from4h ? d.h4 : d.d1;
       if (!base) continue;
-      out.set(d.market, withInterval(CHART, () => vstopTrendSeriesFromBase(d.chart, base, CHART)));
+      out.set(d.market, withInterval(CHART, () => vstopTrendSeriesFromBase(d.chart, base, CHART, from4h ? "4h" : "1d")));
     }
     config.strategy.vstop = saved;
     return out;
@@ -150,7 +153,7 @@ async function main() {
     const group = settings.filter((s) => s.tf === tf && series.has(s));
     if (!group.length) continue;
     out.push("");
-    out.push(`${tf} Volatility Stop:`);
+    out.push(`${real(tf)} Volatility Stop${tf.endsWith("*") ? " -- built from Phoenix's 4h candles (the row above uses Phoenix's own daily candles)" : ""}:`);
     for (const s of group) {
       const r = run(s);
       results.push({ s, r });
@@ -167,6 +170,35 @@ async function main() {
     out.push(`Not compared -- Phoenix doesn't have enough history for them on every market: ${tooLittle.map((s) => `${s.tf} L${s.length} x${s.factor}`).join(", ")}`);
   }
 
+  // Daily candle check: Phoenix's own daily candles vs daily candles built from its 4h ones.
+  {
+    const { aggregateCandles } = await import("./indicators/vstop.js");
+    const hours = new Map<number, number>();
+    let days = 0;
+    let match = 0;
+    let missing = 0;
+    for (const d of data) {
+      if (!d.d1 || !d.h4) continue;
+      for (const k of d.d1) hours.set(new Date(k.time * 1000).getUTCHours(), (hours.get(new Date(k.time * 1000).getUTCHours()) ?? 0) + 1);
+      const built = new Map(aggregateCandles(d.h4, 14400, 86400).map((k) => [k.time, k]));
+      for (const k of d.d1) {
+        const b = built.get(k.time);
+        if (k.time < d.h4[0].time + 86400) continue;
+        days++;
+        if (!b) {
+          missing++;
+          continue;
+        }
+        if (Math.abs(b.close - k.close) / k.close < 0.001 && Math.abs(b.high - k.high) / k.high < 0.001 && Math.abs(b.low - k.low) / k.low < 0.001) match++;
+      }
+    }
+    const hourList = [...hours.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([h, n]) => `${String(h).padStart(2, "0")}:00 UTC (${n})`).join(", ");
+    out.push("");
+    out.push(
+      `Daily candle check: Phoenix's daily candles start at ${hourList || "?"}; of ${days} days, ${match} match the daily candles built from 4h ones (high, low and close within 0.1%), ${missing} have no matching built day.`
+    );
+  }
+
   // Steadiness: profitable in BOTH halves, ranked by the weaker half.
   const steady = results.filter((x) => x.r.first > 0 && x.r.second > 0).sort((a, b) => Math.min(b.r.first, b.r.second) - Math.min(a.r.first, a.r.second));
   const best = [...results].sort((a, b) => b.r.all.normalUsd - a.r.all.normalUsd);
@@ -180,11 +212,12 @@ async function main() {
   if (series.has(mine)) picks.push(mine);
   for (const x of best) if (picks.length < 6 && !picks.includes(x.s)) picks.push(x.s);
   out.push("");
-  out.push(`TAKE-PROFIT at +${TP_PCT}% from entry (that's +${(TP_PCT * config.risk.maxLeverage).toFixed(0)}% on the margin at ${config.risk.maxLeverage}x) -- none / sell everything there / sell half there and let the rest ride the line:`);
+  out.push(`TAKE-PROFIT at +${TP_PCT}% from entry (that's +${(TP_PCT * config.risk.maxLeverage).toFixed(0)}% on the margin at ${config.risk.maxLeverage}x) -- none / sell everything at +3%, +${TP_PCT}% or +8% / sell half at +${TP_PCT}% and let the rest ride the line:`);
   for (const s of picks) {
     out.push(`  ${name(s).trim()}${isMine(s) ? " (yours)" : ""}:`);
     out.push(`    no take-profit:   ${row(run(s))}`);
-    out.push(`    all at +${TP_PCT}%:      ${row(run(s, { pct: TP_PCT, fraction: 1 }))}`);
+    for (const pct of [...new Set([3, TP_PCT, 8])].sort((a, b) => a - b))
+      out.push(`    all at +${pct}%:${" ".repeat(Math.max(1, 8 - String(pct).length))}${row(run(s, { pct, fraction: 1 }))}`);
     out.push(`    half at +${TP_PCT}%:     ${row(run(s, { pct: TP_PCT, fraction: 0.5 }))}`);
   }
   console.log(out.join("\n"));
