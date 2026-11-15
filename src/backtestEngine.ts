@@ -39,7 +39,7 @@ export interface BtTrade {
   exitTime: number;
   ret: number; // after fees, as a fraction of the position's value
   mult: number; // momentum size multiplier for this trade
-  exit: "signal" | "stop" | "take-profit" | "early exit" | "time limit" | "still open";
+  exit: "signal" | "stop" | "take-profit" | "early exit" | "time limit" | "trend flip" | "still open";
 }
 
 function numEnv(name: string, fallback: number): number {
@@ -56,7 +56,7 @@ export function marginPerNotional(): number {
 }
 
 /** Same check as live sizing: skip when the stop sits at/after ~90% of the way to liquidation. */
-function stopPastLiquidation(entry: number, stop: number): boolean {
+export function stopPastLiquidation(entry: number, stop: number): boolean {
   const liq = marginPerNotional() - 0.5 / config.risk.maxLeverage;
   return Math.abs(stop - entry) / entry >= liq * 0.9;
 }
@@ -129,7 +129,19 @@ function trendSignals(strategy: "utbot" | "supertrend" | "forecast", c: Candle[]
   };
 }
 
-function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forecast", c: Candle[], hist: number[], minMult: number, allow: Allow): BtTrade[] {
+/**
+ * Riding the Volatility Stop (VSTOP_EXIT): `trend[i]` is the filter's trend
+ * as of candle i's close (null = not enough history). Entries only with
+ * the trend; the exit is the first candle whose close sees the trend
+ * against the trade (filled at the next open); the stop is `stopPct`% from
+ * entry instead of the strategy's ATR safety stop.
+ */
+export interface VStopExit {
+  trend: Array<boolean | null>;
+  stopPct: number;
+}
+
+function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forecast", c: Candle[], hist: number[], minMult: number, allow: Allow, vx?: VStopExit): BtTrade[] {
   const sig = trendSignals(strategy, c);
   const trades: BtTrade[] = [];
   const fee = takerFee();
@@ -148,7 +160,10 @@ function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forec
       const gapped = p.side === 1 ? c[i].open <= p.stop : c[i].open >= p.stop;
       const hit = p.side === 1 ? c[i].low <= p.stop : c[i].high >= p.stop;
       if (hit) close(gapped ? c[i].open : p.stop, i, "stop");
-      else if ((p.side === 1 ? sig.exitLong(i) : sig.exitShort(i)) && i + 1 < c.length) close(c[i + 1].open, i + 1, "signal");
+      else if (vx) {
+        const t = vx.trend[i];
+        if (t !== null && t !== (p.side === 1) && i + 1 < c.length) close(c[i + 1].open, i + 1, "trend flip");
+      } else if ((p.side === 1 ? sig.exitLong(i) : sig.exitShort(i)) && i + 1 < c.length) close(c[i + 1].open, i + 1, "signal");
     }
     if (!pos && i + 1 < c.length) {
       const side = sig.signal(i);
@@ -156,9 +171,10 @@ function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forec
         const entry = c[i + 1].open;
         const line = sig.line(i, side);
         const stillBeyondLine = side === 1 ? entry > line : entry < line;
-        const stop = sig.stopFor(i, side, entry);
+        const stop = vx ? entry * (1 - (side * vx.stopPct) / 100) : sig.stopFor(i, side, entry);
         const mult = momentumMultiplier(hist, i, side);
-        if (stillBeyondLine && !stopPastLiquidation(entry, stop) && mult >= minMult && allow(i, side)) {
+        const withTrend = !vx || vx.trend[i] === (side === 1);
+        if (stillBeyondLine && withTrend && !stopPastLiquidation(entry, stop) && mult >= minMult && allow(i, side)) {
           pos = { side, entry, stop, entryIndex: i + 1, mult };
         }
       }
@@ -435,14 +451,14 @@ export function backtestMarket(
   strategy: BtStrategy,
   minMult = 0,
   allow: Allow = () => true,
-  opts: { mrcStopPct?: number } = {}
+  opts: { mrcStopPct?: number; vstopExit?: VStopExit } = {}
 ): BtTrade[] {
   const hist = macdHistogram(closed);
   if (strategy === "mrc") return simulateMrc(market, closed, hist, minMult, allow, opts.mrcStopPct);
   if (strategy === "harmonic") return simulateHarmonic(market, closed, hist, minMult, allow);
   return strategy === "divergence"
     ? simulateDivergence(market, closed, hist, minMult, allow)
-    : simulateTrend(market, strategy, closed, hist, minMult, allow);
+    : simulateTrend(market, strategy, closed, hist, minMult, allow, opts.vstopExit);
 }
 
 export interface BtSummary {

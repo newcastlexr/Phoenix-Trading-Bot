@@ -28,6 +28,7 @@ import {
   marginPerNotional,
   SKIP_AGAINST,
   SKIP_WEAK_HALF,
+  stopPastLiquidation,
   type BtStrategy,
   type BtTrade,
   type BtSummary,
@@ -267,6 +268,51 @@ async function main() {
           `  -> the filter ${withF.normalUsd > without.normalUsd ? "HELPED" : "did NOT help"} (${money(withF.normalUsd - without.normalUsd)})${without.trades < 30 ? " (under 30 trades -- a hint, not proof)" : ""}`
         );
         extras.push(`trend filter ${money(withF.normalUsd)} vs ${money(without.normalUsd)} without (from ${day(firstTime)})`);
+
+        // VSTOP_EXIT: ride the Volatility Stop instead of the strategy's own exits.
+        if ((config.strategy.vstop.exit as string[]).includes(strategy)) {
+          const mine = config.strategy.vstop.exitStopPct;
+          const ride = (pct: number) =>
+            data
+              .filter(({ market }) => vstop.has(market))
+              .flatMap(({ market, candles }) => {
+                const t = vstop.get(market)!;
+                return backtestMarket(market, candles, strategy, 0, (i) => t[i] !== null, { vstopExit: { trend: t, stopPct: pct } });
+              });
+          const hold = (ts: BtTrade[]) => {
+            const done = ts.filter((t) => t.exit !== "still open");
+            if (!done.length) return "";
+            const avgH = done.reduce((a, t) => a + (t.exitTime - t.entryTime), 0) / done.length / 3600;
+            return `, average hold ${avgH >= 48 ? `${(avgH / 24).toFixed(1)} days` : `${avgH.toFixed(0)} hours`}`;
+          };
+          const sizes = [...new Set([4, 6, 8, mine])].sort((a, b) => a - b);
+          out.push(`  Riding the ${vstopLabel()} instead of ${strategy}'s own exits (VSTOP_EXIT) -- enter on the ${strategy} flip WITH its trend, exit on a finished candle closing past the line:`);
+          const results: Array<{ pct: number; s: BtSummary }> = [];
+          for (const pct of sizes) {
+            const name = `  ${pct}% stop${pct === mine ? " (yours)" : ""}:`.padEnd(20);
+            if (stopPastLiquidation(1, 1 - pct / 100)) {
+              out.push(`  ${name} past liquidation at ${config.risk.maxLeverage}x -- the stop would never get the chance`);
+              continue;
+            }
+            const ts = ride(pct);
+            const r = summarize(ts, marginUsd);
+            results.push({ pct, s: r });
+            out.push(`${line(name, r)}${hold(ts)}`);
+            if (pct === mine) {
+              const ex = Object.entries(r.exits).map(([k, v]) => `${v} ${k}`).join(", ");
+              if (ex) out.push(`      exits: ${ex}`);
+            }
+          }
+          out.push(line(`  ${strategy}'s own exits, filter on entries:`, withF));
+          const top = [...results].sort((a, b) => b.s.normalUsd - a.s.normalUsd)[0];
+          if (top) {
+            out.push(
+              `  -> riding the line ${top.s.normalUsd > withF.normalUsd ? "BEAT" : "did NOT beat"} ${strategy}'s own exits (best: ${top.pct}% stop, ${money(top.s.normalUsd)} vs ${money(withF.normalUsd)})${top.s.trades < 30 ? " (under 30 trades -- a hint, not proof)" : ""}`
+            );
+            const mineR = results.find((x) => x.pct === mine);
+            extras.push(`riding the line ${mineR ? money(mineR.s.normalUsd) : "n/a"} (${mine}% stop)`);
+          }
+        }
       }
       sum.push(`${label}${s.trades} trades, ${Math.round((100 * s.wins) / s.trades)}% won, ${money(s.normalUsd)} (worst drop ${money(s.normalWorstDropUsd)})`);
       sum.push(`${" ".repeat(11)}${longs} | ${shorts}`);

@@ -20,7 +20,7 @@ import {
 import { loadPositions, savePositions } from "./state/positionStore.js";
 import { notifyDiscord } from "./notify/discord.js";
 import { runBacktestOnceInBackground } from "./autoBacktest.js";
-import { vstopTrend } from "./vstopFilter.js";
+import { vstopLabel, vstopTrend } from "./vstopFilter.js";
 import { momentumCheck } from "./momentumFilter.js";
 import { isTrendStrategy, type Candle, type OpenPosition, type TradeDecision } from "./types.js";
 
@@ -232,6 +232,17 @@ async function runCycleInner(vulcan: VulcanClient) {
     // Each strategy's exits read its own candle size (SUPERTREND_INTERVAL etc.).
     const posInterval = intervalFor(pos.strategy);
     const candles = await vulcan.getRecentCandles(pos.market, undefined, posInterval);
+    // VSTOP_EXIT: ride the Volatility Stop -- close only when a finished
+    // higher-timeframe candle has closed past the line (the stop covers the rest).
+    if ((config.strategy.vstop.exit as string[]).includes(pos.strategy ?? "")) {
+      const f = await vstopTrend(vulcan, pos.market, undefined, posInterval);
+      if (f.ok && f.trendUp !== (pos.side === "bid")) {
+        await flattenPosition(vulcan, pos, `${f.label} flipped to ${f.trendUp ? "UPtrend" : "DOWNtrend"} (line $${+f.stop.toPrecision(6)}) -- a finished candle closed past it`);
+      } else if (!f.ok) {
+        logger.warn("Volatility Stop unavailable -- holding the position on its stop", { market: pos.market, reason: f.reason });
+      }
+      continue;
+    }
     if (isTrendStrategy(pos.strategy)) {
       const flipReason = withInterval(posInterval, () =>
         pos.strategy === "utbot" ? utbotExitReason(pos, candles) : pos.strategy === "forecast" ? forecastExitReason(pos, candles) : supertrendExitReason(pos, candles)
@@ -323,7 +334,8 @@ async function runCycleInner(vulcan: VulcanClient) {
             : { market, action: "hold", reason: `Momentum filter: ${m.reason} -- ${strat} ${d.action === "enter_long" ? "long" : "short"} skipped` };
         }
         // Volatility Stop trend filter: longs only in its uptrend, shorts only in its downtrend.
-        if (d.action !== "hold" && config.strategy.vstop.filter.includes(strat)) {
+        const ridesLine = (config.strategy.vstop.exit as string[]).includes(strat);
+        if (d.action !== "hold" && (config.strategy.vstop.filter.includes(strat) || ridesLine)) {
           const f = await vstopTrend(vulcan, market, undefined, iv);
           const long = d.action === "enter_long";
           if (!f.ok) {
@@ -337,6 +349,11 @@ async function runCycleInner(vulcan: VulcanClient) {
           } else {
             vstopWarned.delete(market);
             d = { ...d, reason: `${d.reason}. Trend filter: ${f.label} is in ${f.trendUp ? "uptrend" : "downtrend"} (line $${+f.stop.toPrecision(6)}) ✓` };
+            // VSTOP_EXIT: hold until the line is crossed; a fixed % stop replaces the ATR safety stop.
+            if (ridesLine) {
+              const pct = config.strategy.vstop.exitStopPct;
+              d = { ...d, stopLossPrice: currentPrice * (1 - ((long ? 1 : -1) * pct) / 100) };
+            }
           }
         }
         if (d.action !== "hold") {
@@ -389,7 +406,9 @@ async function runCycleInner(vulcan: VulcanClient) {
 
       void notifyDiscord(
         `🟢 **Opened ${market} ${side === "bid" ? "long" : "short"}** @ $${currentPrice} -- $${marginForNotional(sizing.sizeUsd!).toFixed(2)} of your money at ${config.risk.maxLeverage}x ($${sizing.sizeUsd!.toFixed(2)} position), ${
-          isTrendStrategy(decision.strategy)
+          (config.strategy.vstop.exit as string[]).includes(decision.strategy ?? "")
+            ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.vstop.exitStopPct}% from entry), no take-profit -- holds until a finished candle closes past the ${vstopLabel(intervalFor(decision.strategy!))} line`
+            : isTrendStrategy(decision.strategy)
             ? `safety stop $${+decision.stopLossPrice!.toPrecision(6)} (${decision.strategy === "utbot" ? `${config.strategy.utbotStopAtr} ATR past the UT Bot trailing stop` : decision.strategy === "forecast" ? `${config.strategy.forecast.stopPct}% from entry` : `${config.strategy.supertrendStopAtr} ATR past the Supertrend line`}), no take-profit -- exits on the opposite signal`
             : decision.strategy === "mrc"
               ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.mrc.stopPct}% from entry), take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (inner line)`

@@ -149,6 +149,14 @@ export const config = {
       atrFactor: numEnv("VSTOP_ATR_FACTOR", 3),
       tfMultiple: numEnv("VSTOP_TF_MULTIPLE", 3),
       timeframe: strEnv("VSTOP_TIMEFRAME", ""),
+      // Trend strategies (supertrend / utbot / forecast) listed here ride the
+      // Volatility Stop instead of their own exits (owner's rule, 2026-11-14):
+      // enter on the strategy's flip in the filter's direction, then hold
+      // until a FINISHED higher-timeframe candle closes past the line. Their
+      // own flips no longer close the trade; a fixed stop
+      // VSTOP_EXIT_STOP_PCT% from entry replaces their ATR safety stop.
+      exit: parseFilterStrategies(strEnv("VSTOP_EXIT", "")).filter((x) => x === "supertrend" || x === "utbot" || x === "forecast"),
+      exitStopPct: numEnv("VSTOP_EXIT_STOP_PCT", 8),
     },
     // Harmonic XABCD patterns, found by the XoRonX "Harmonic Pattern Finder
     // V3" engine (src/indicators/hpf.ts, its default settings). When it shows
