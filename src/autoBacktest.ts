@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -9,12 +10,28 @@ import { notifyDiscord } from "./notify/discord.js";
 
 // Change this to have the bot run the backtest once more after the next
 // deploy. A marker file on the persistent disk (~/.vulcan) records that this
-// run was posted, so ordinary restarts don't repeat it.
+// run was posted for these settings, so ordinary restarts don't repeat it --
+// but changing a trading setting in Render does (settingsFingerprint).
 const BACKTEST_RUN_ID = "2026-11-14-long-short";
 // Same idea for the MRC settings optimizer (posted once per id).
 const OPTIMIZE_RUN_ID = "2026-11-10-mrc-focus";
 // Arguments for this optimizer run (round 2: finer 1h grid + higher-timeframe trend filter).
 const OPTIMIZE_ARGS = ["1h", "--focus"];
+
+/**
+ * A short fingerprint of the trading settings (strategy, candle sizes,
+ * indicator and filter settings -- never wallet, keys or webhook). It's
+ * part of the marker name, so changing a setting in Render reruns the
+ * backtest with the new settings after the redeploy.
+ */
+const SETTING_NAMES = /^(STRATEGY|MARKETS|CANDLE_INTERVAL|CANDLE_LOOKBACK|STOP_LOSS_PCT|MAX_LEVERAGE|PROFIT_SHARE_AT_PARTIAL_PCT|(DIVERGENCE|FIB|FORECAST|HARMONIC|MOMENTUM|MRC|RSI|SUPERTREND|UTBOT|VSTOP)_[A-Z0-9_]+)$/;
+export function settingsFingerprint(env: NodeJS.ProcessEnv = process.env): string {
+  const pairs = Object.keys(env)
+    .filter((k) => SETTING_NAMES.test(k) && env[k] !== "")
+    .sort()
+    .map((k) => `${k}=${env[k]!.trim()}`);
+  return createHash("sha256").update(pairs.join("\n")).digest("hex").slice(0, 10);
+}
 
 /** Discord allows 2,000 characters per message; leave room for the code block. */
 function discordChunks(text: string, limit = 1900): string[] {
@@ -80,7 +97,7 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 export function runBacktestOnceInBackground(): void {
   if (!config.discordWebhookUrl || running) return;
   const markerDir = join(homedir(), ".vulcan");
-  const marker = join(markerDir, `backtest-posted-${BACKTEST_RUN_ID}`);
+  const marker = join(markerDir, `backtest-posted-${BACKTEST_RUN_ID}-${settingsFingerprint()}`);
   const lastRunFile = join(markerDir, "backtest-last-run");
   const afterDeploy =
     process.env.BACKTEST_ON_START !== "false" && !existsSync(marker);

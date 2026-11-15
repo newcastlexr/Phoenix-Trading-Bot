@@ -115,8 +115,11 @@ itself after a deploy (in separate processes, one after another, so trading
 isn't slowed) and posts the results to Discord -- after each deploy and then weekly
 (`BACKTEST_WEEKLY=false` stops the weekly run): the full report with each
 strategy on its own candle size, then `--summary` runs on the other candle
-sizes in 5m / 1h / 4h for comparison. `BACKTEST_RUN_ID` in `src/autoBacktest.ts`
-decides when it runs again; `BACKTEST_ON_START=false` turns it off.
+sizes in 5m / 1h / 4h for comparison. It also runs again whenever a trading setting
+changes in Render (strategy, candle sizes, indicator, momentum and trend-filter
+settings -- not wallet, keys or webhook), so a settings change shows its result.
+Bumping `BACKTEST_RUN_ID` in `src/autoBacktest.ts` forces another run;
+`BACKTEST_ON_START=false` turns it off.
 
 ## Going live (after paper mode has proven out)
 
