@@ -139,16 +139,21 @@ function trendSignals(strategy: "utbot" | "supertrend" | "forecast", c: Candle[]
 export interface VStopExit {
   trend: Array<boolean | null>;
   stopPct: number;
+  /** Optional take-profit: a limit order tpPct% from entry selling tpFraction (0-1] of the position; the rest keeps riding. */
+  tpPct?: number;
+  tpFraction?: number;
 }
 
 function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forecast", c: Candle[], hist: number[], minMult: number, allow: Allow, vx?: VStopExit): BtTrade[] {
   const sig = trendSignals(strategy, c);
   const trades: BtTrade[] = [];
   const fee = takerFee();
-  let pos: { side: 1 | -1; entry: number; stop: number; entryIndex: number; mult: number } | null = null;
+  let pos: { side: 1 | -1; entry: number; stop: number; entryIndex: number; mult: number; tp?: number; tpDone: boolean; banked: number } | null = null;
+  const tpFrac = vx?.tpPct ? Math.min(1, Math.max(0, vx.tpFraction ?? 1)) : 0;
   const close = (exitPrice: number, i: number, exit: BtTrade["exit"], feeOut = fee) => {
     const p = pos!;
-    const ret = (p.side * (exitPrice - p.entry)) / p.entry - fee - feeOut;
+    const rem = p.tpDone ? 1 - tpFrac : 1;
+    const ret = p.banked + (rem * p.side * (exitPrice - p.entry)) / p.entry - fee - rem * feeOut;
     trades.push({ market, side: p.side, entryTime: c[p.entryIndex].time, exitTime: c[i].time, ret, mult: p.mult, exit });
     pos = null;
   };
@@ -159,8 +164,14 @@ function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forec
       // A gap through the stop fills at the open, not the stop price.
       const gapped = p.side === 1 ? c[i].open <= p.stop : c[i].open >= p.stop;
       const hit = p.side === 1 ? c[i].low <= p.stop : c[i].high >= p.stop;
+      const tpHit = p.tp !== undefined && !p.tpDone && (p.side === 1 ? c[i].high >= p.tp : c[i].low <= p.tp);
       if (hit) close(gapped ? c[i].open : p.stop, i, "stop");
+      else if (tpHit && tpFrac >= 1) close(p.tp!, i, "take-profit", makerFee());
       else if (vx) {
+        if (tpHit) {
+          p.banked = (tpFrac * p.side * (p.tp! - p.entry)) / p.entry - tpFrac * makerFee();
+          p.tpDone = true;
+        }
         const t = vx.trend[i];
         if (t !== null && t !== (p.side === 1) && i + 1 < c.length) close(c[i + 1].open, i + 1, "trend flip");
       } else if ((p.side === 1 ? sig.exitLong(i) : sig.exitShort(i)) && i + 1 < c.length) close(c[i + 1].open, i + 1, "signal");
@@ -175,7 +186,7 @@ function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forec
         const mult = momentumMultiplier(hist, i, side);
         const withTrend = !vx || vx.trend[i] === (side === 1);
         if (stillBeyondLine && withTrend && !stopPastLiquidation(entry, stop) && mult >= minMult && allow(i, side)) {
-          pos = { side, entry, stop, entryIndex: i + 1, mult };
+          pos = { side, entry, stop, entryIndex: i + 1, mult, tpDone: false, banked: 0, ...(vx?.tpPct ? { tp: entry * (1 + (side * vx.tpPct) / 100) } : {}) };
         }
       }
     }

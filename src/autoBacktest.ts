@@ -17,6 +17,10 @@ const BACKTEST_RUN_ID = "2026-11-14-long-short";
 const OPTIMIZE_RUN_ID = "2026-11-10-mrc-focus";
 // Arguments for this optimizer run (round 2: finer 1h grid + higher-timeframe trend filter).
 const OPTIMIZE_ARGS = ["1h", "--focus"];
+// Supertrend riding the Volatility Stop: timeframe / Length / ATR sweep plus
+// the take-profit scenario (posted once per id). Args: chart interval, TP %.
+const SWEEP_RUN_ID = "2026-11-14-vstop-sweep";
+const SWEEP_ARGS = ["1h", "5"];
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
@@ -116,7 +120,10 @@ export function runBacktestOnceInBackground(): void {
   const optMarker = join(markerDir, `optimizer-posted-${OPTIMIZE_RUN_ID}`);
   const optimize =
     process.env.BACKTEST_ON_START !== "false" && !existsSync(optMarker);
-  if (!afterDeploy && !weekly && !optimize) return;
+  const sweepMarker = join(markerDir, `sweep-posted-${SWEEP_RUN_ID}`);
+  const sweep =
+    process.env.BACKTEST_ON_START !== "false" && !existsSync(sweepMarker);
+  if (!afterDeploy && !weekly && !optimize && !sweep) return;
   running = true;
 
   const script = join(dirname(fileURLToPath(import.meta.url)), "backtest.js");
@@ -189,6 +196,28 @@ export function runBacktestOnceInBackground(): void {
           );
         mkdirSync(markerDir, { recursive: true });
         writeFileSync(optMarker, new Date().toISOString());
+      }
+      if (sweep) {
+        logger.info("Running the Volatility Stop sweep in the background; results go to Discord");
+        const r = await runChild(
+          join(dirname(fileURLToPath(import.meta.url)), "vstopSweep.js"),
+          SWEEP_ARGS,
+          process.env,
+        );
+        if (r.out) {
+          logger.info(`Volatility Stop sweep results:\n${r.out}`);
+          await notifyDiscord(
+            "🧪 **Supertrend riding the Volatility Stop -- settings sweep** -- every Volatility Stop timeframe / Length / ATR factor over the same stretch, split into halves (a setting that made money in BOTH halves is less likely to be luck), then a take-profit at +" + SWEEP_ARGS[1] + "% from entry. Replayed on past candles only; no trades were placed.",
+          );
+          for (const chunk of discordChunks(r.out))
+            await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        if (r.err)
+          await notifyDiscord(
+            `⚠️ **Volatility Stop sweep didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`,
+          );
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(sweepMarker, new Date().toISOString());
       }
     } catch (e) {
       logger.warn("Couldn't post backtest results", {
