@@ -107,7 +107,7 @@ replayed. `BACKTEST_STRATEGIES` (default
 money each trade uses) adjust the run.
 
 MRC also gets the same trades re-run with 2%, 3%, 4% and 5% stops (plus
-your `MRC_STOP_PCT`). `--summary` prints two lines per strategy instead of
+your `MRC_STOP_PCT`). `--summary` prints three lines per strategy instead of
 the full report.
 
 With `DISCORD_WEBHOOK_URL` set, the bot also runs the backtest once by

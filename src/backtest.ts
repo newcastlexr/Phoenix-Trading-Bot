@@ -192,6 +192,16 @@ async function main() {
       }
       const extras: string[] = [];
       out.push(`  ${s.trades} trades, ${s.wins} won (${Math.round((100 * s.wins) / s.trades)}%)`);
+      // Long vs short: e.g. in a falling market, are the losses all on the long side?
+      const sideLine = (name: string, side: 1 | -1) => {
+        const ts = all.filter((t) => t.side === side);
+        if (!ts.length) return `${name} none`;
+        const x = summarize(ts, marginUsd);
+        return `${name} ${x.trades} trade${x.trades === 1 ? "" : "s"}, ${Math.round((100 * x.wins) / x.trades)}% won, ${money(x.normalUsd)}`;
+      };
+      const longs = sideLine("Longs:", 1);
+      const shorts = sideLine("Shorts:", -1);
+      out.push(`  ${longs}   |   ${shorts}`);
       out.push(`  Normal sizing:    ${money(s.normalUsd)}   worst drop ${money(s.normalWorstDropUsd)}`);
       out.push(
         `  Momentum sizing:  ${money(s.momentumUsd)}   worst drop ${money(s.momentumWorstDropUsd)}   average size ${Math.round(100 * s.avgMult)}%`
@@ -259,6 +269,7 @@ async function main() {
         extras.push(`trend filter ${money(withF.normalUsd)} vs ${money(without.normalUsd)} without (from ${day(firstTime)})`);
       }
       sum.push(`${label}${s.trades} trades, ${Math.round((100 * s.wins) / s.trades)}% won, ${money(s.normalUsd)} (worst drop ${money(s.normalWorstDropUsd)})`);
+      sum.push(`${" ".repeat(11)}${longs} | ${shorts}`);
       sum.push(`${" ".repeat(11)}${extras.join(" | ")}`);
       out.push(`  Exits: ${Object.entries(s.exits).map(([k, v]) => `${v} ${k}`).join(", ")}`);
       out.push(`  By market: ${perMarket.join(", ")}`);

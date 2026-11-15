@@ -10,7 +10,7 @@ import { notifyDiscord } from "./notify/discord.js";
 // Change this to have the bot run the backtest once more after the next
 // deploy. A marker file on the persistent disk (~/.vulcan) records that this
 // run was posted, so ordinary restarts don't repeat it.
-const BACKTEST_RUN_ID = "2026-11-14-fib-tp";
+const BACKTEST_RUN_ID = "2026-11-14-long-short";
 // Same idea for the MRC settings optimizer (posted once per id).
 const OPTIMIZE_RUN_ID = "2026-11-10-mrc-focus";
 // Arguments for this optimizer run (round 2: finer 1h grid + higher-timeframe trend filter).
@@ -71,7 +71,7 @@ function runChild(
  * another so the trading loop isn't slowed, and posts the results to
  * Discord -- for checking them from a phone without the Render Shell. The
  * bot's own candle size gets the full report; the other sizes in
- * COMPARE_INTERVALS get two-line summaries. Market data only: never touches
+ * COMPARE_INTERVALS get three-line summaries. Market data only: never touches
  * the wallet or places an order. BACKTEST_ON_START=false turns it off.
  */
 let running = false;
