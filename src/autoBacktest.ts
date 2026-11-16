@@ -21,6 +21,9 @@ const OPTIMIZE_ARGS = ["1h", "--focus"];
 // the take-profit scenario (posted once per id). Args: chart interval, TP %.
 const SWEEP_RUN_ID = "2026-11-14-vstop-sweep-2";
 const SWEEP_ARGS = ["1h", "5"];
+// VuManChu Cipher B signals test (posted once per id). Args: intervals, stop %.
+const CIPHER_RUN_ID = "2026-11-16-cipher-b";
+const CIPHER_ARGS = ["1h,4h", "5"];
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
@@ -123,7 +126,9 @@ export function runBacktestOnceInBackground(): void {
   const sweepMarker = join(markerDir, `sweep-posted-${SWEEP_RUN_ID}`);
   const sweep =
     process.env.BACKTEST_ON_START !== "false" && !existsSync(sweepMarker);
-  if (!afterDeploy && !weekly && !optimize && !sweep) return;
+  const cipherMarker = join(markerDir, `cipher-posted-${CIPHER_RUN_ID}`);
+  const cipher = process.env.BACKTEST_ON_START !== "false" && !existsSync(cipherMarker);
+  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher) return;
   running = true;
 
   const script = join(dirname(fileURLToPath(import.meta.url)), "backtest.js");
@@ -218,6 +223,20 @@ export function runBacktestOnceInBackground(): void {
           );
         mkdirSync(markerDir, { recursive: true });
         writeFileSync(sweepMarker, new Date().toISOString());
+      }
+      if (cipher) {
+        logger.info("Running the Cipher B test in the background; results go to Discord");
+        const r = await runChild(join(dirname(fileURLToPath(import.meta.url)), "cipherTest.js"), CIPHER_ARGS, process.env);
+        if (r.out) {
+          logger.info(`Cipher B test results:\n${r.out}`);
+          await notifyDiscord(
+            "🧪 **VuManChu Cipher B -- backtest** -- buy/sell circles and divergence dots as entries, two kinds of exit, with and without your Volatility Stop trend filter, all over the same stretch. Replayed on past candles only; no trades were placed."
+          );
+          for (const chunk of discordChunks(r.out)) await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        if (r.err) await notifyDiscord(`⚠️ **Cipher B test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(cipherMarker, new Date().toISOString());
       }
     } catch (e) {
       logger.warn("Couldn't post backtest results", {
