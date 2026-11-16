@@ -22,8 +22,8 @@ const OPTIMIZE_ARGS = ["1h", "--focus"];
 const SWEEP_RUN_ID = "2026-11-14-vstop-sweep-2";
 const SWEEP_ARGS = ["1h", "5"];
 // VuManChu Cipher B signals test (posted once per id). Args: intervals, stop %.
-const CIPHER_RUN_ID = "2026-11-16-cipher-b";
-const CIPHER_ARGS = ["1h,4h", "5"];
+const CIPHER_RUN_ID = "2026-11-16-cipher-b-5m-15m";
+const CIPHER_ARGS = ["5m,15m", "5"];
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
