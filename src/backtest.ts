@@ -49,6 +49,9 @@ function settingsLabel(s: BtStrategy): string {
     return b === sell ? `${b}, safety stop ${c.utbotStopAtr} ATR` : `buy copy ${b} / sell copy ${sell}, safety stop ${c.utbotStopAtr} ATR`;
   }
   if (s === "supertrend") return `ATR ${c.supertrendAtrLength} x ${c.supertrendMultiplier}, safety stop ${c.supertrendStopAtr} ATR`;
+  if (s === "cipher") {
+    return `VuManChu Cipher B, ${c.cipher.entry === "divergence" ? "divergence dots" : "buy/sell circles"} in, the next opposite one out, stop ${c.cipher.stopPct}%`;
+  }
   if (s === "forecast") {
     const f = c.forecast;
     return `LuxAlgo Adaptive Harmonic Forecast: ${f.sines} cycles fitted to ${f.lookback} closes, refit every candle; long/short when the next forecast turn is a bottom/top within ${f.entryWithin} candles, exit on the opposite, stop ${f.stopPct}%`;
@@ -78,10 +81,10 @@ async function main() {
   const summaryMode = args.includes("--summary"); // two lines per strategy, for comparing candle sizes
   const argMarkets = args.filter((a) => !/^\d+$/.test(a) && !a.startsWith("--")).map((a) => a.toUpperCase());
   const markets = argMarkets.length ? argMarkets : config.markets;
-  const strategies = (process.env.BACKTEST_STRATEGIES || "utbot,supertrend,divergence,mrc,harmonic,forecast")
+  const strategies = (process.env.BACKTEST_STRATEGIES || "utbot,supertrend,divergence,mrc,harmonic,forecast,cipher")
     .split(",")
     .map((s) => s.trim().toLowerCase())
-    .filter((s): s is BtStrategy => ["utbot", "supertrend", "divergence", "mrc", "harmonic", "forecast"].includes(s));
+    .filter((s): s is BtStrategy => ["utbot", "supertrend", "divergence", "mrc", "harmonic", "forecast", "cipher"].includes(s));
   const marginRaw = Number(process.env.BACKTEST_MARGIN_USD);
   const marginUsd = Number.isFinite(marginRaw) && marginRaw > 0 ? marginRaw : 10;
   const notional = marginUsd / marginPerNotional();

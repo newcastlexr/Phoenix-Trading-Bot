@@ -5,6 +5,7 @@ import { closedCandles, computeSupertrend, intervalSeconds, latestFlip } from ".
 import { computeUtBot } from "./indicators/utbot.js";
 import { computeMrc, type MrcPoint } from "./indicators/mrc.js";
 import { forecastTurns } from "./indicators/forecast.js";
+import { computeWaveTrend } from "./indicators/wavetrend.js";
 import { runHpf, HPF_DEFAULTS, HPF_PATTERNS, type HpfMatch, type HpfSettings } from "./indicators/hpf.js";
 import { computeFibLevels, fibExtension } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
@@ -509,5 +510,49 @@ export function forecastExitReason(pos: OpenPosition, candles: Candle[]): string
   const sig = forecastSignal(closed.map((k) => k.close), closed.length - 1);
   const long = pos.side === "bid";
   if ((long && sig.side === -1) || (!long && sig.side === 1)) return `forecast flipped: ${sig.text}`;
+  return null;
+}
+
+/**
+ * VuManChu Cipher B on the last finished candle: +1 = a buy signal (buy
+ * circle, or bullish divergence dot with CIPHER_ENTRY=divergence), -1 = a
+ * sell signal, 0 = none. Same rules as the backtest (src/indicators/wavetrend.ts).
+ */
+export function cipherSignal(closed: Candle[]): { side: 1 | -1 | 0; text: string } {
+  if (closed.length < 100) return { side: 0, text: `needs 100+ finished candles, has ${closed.length}` };
+  const w = computeWaveTrend(closed);
+  const i = closed.length - 1;
+  const divergence = config.strategy.cipher.entry === "divergence";
+  const up = divergence ? w.bullDiv[i] : w.buy[i];
+  const down = divergence ? w.bearDiv[i] : w.sell[i];
+  const wt = `WaveTrend ${w.wt1[i].toFixed(1)} / ${w.wt2[i].toFixed(1)}`;
+  if (up) return { side: 1, text: `${divergence ? "bullish divergence dot" : "buy circle (waves crossed up while oversold)"}, ${wt}` };
+  if (down) return { side: -1, text: `${divergence ? "bearish divergence dot" : "sell circle (waves crossed down while overbought)"}, ${wt}` };
+  return { side: 0, text: `no ${divergence ? "divergence dot" : "circle"} on the last candle (${wt})` };
+}
+
+export function evaluateCipherEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
+  const closed = closedCandles(candles, config.candleInterval);
+  const sig = cipherSignal(closed);
+  if (sig.side === 0) return { market, action: "hold", reason: `Cipher B: ${sig.text}` };
+  const pct = config.strategy.cipher.stopPct / 100;
+  return {
+    market,
+    action: sig.side === 1 ? "enter_long" : "enter_short",
+    strategy: "cipher",
+    signalTime: closed[closed.length - 1].time,
+    reason: `Cipher B (${config.candleInterval}): ${sig.text} on the candle at ${candleTime(closed, closed.length - 1)}. Exits on the next opposite ${config.strategy.cipher.entry === "divergence" ? "divergence dot" : "circle"}; stop ${config.strategy.cipher.stopPct}%`,
+    stopLossPrice: sig.side === 1 ? currentPrice * (1 - pct) : currentPrice * (1 + pct),
+  };
+}
+
+/** Exit a Cipher B trade on the next opposite signal of the same kind (a finished candle after entry). */
+export function cipherExitReason(pos: OpenPosition, candles: Candle[]): string | null {
+  const closed = closedCandles(candles, config.candleInterval);
+  const last = closed[closed.length - 1];
+  if (!last || (last.time + intervalSeconds(config.candleInterval)) * 1000 <= pos.openedAt) return null;
+  const sig = cipherSignal(closed);
+  const long = pos.side === "bid";
+  if ((long && sig.side === -1) || (!long && sig.side === 1)) return `Cipher B opposite signal: ${sig.text}`;
   return null;
 }

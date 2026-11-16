@@ -5,6 +5,7 @@ import { computeSupertrend } from "./indicators/supertrend.js";
 import { macdHistogram, momentumMultiplier, MOMENTUM_SKIP_LEVELS } from "./indicators/macd.js";
 import { evaluateEntry, forecastSignal, harmonicExits, harmonicSetupsAt, harmonicTriggered, mrcChannel, reevaluatePosition } from "./strategy.js";
 import type { HpfMatch } from "./indicators/hpf.js";
+import { computeWaveTrend } from "./indicators/wavetrend.js";
 
 /**
  * Replays the bot's strategies over FINISHED candles, the way the live bot
@@ -24,7 +25,7 @@ import type { HpfMatch } from "./indicators/hpf.js";
  * Each trade also carries its MACD momentum size (0.5-1.0x) so normal and
  * momentum sizing can be compared on exactly the same trades.
  */
-export type BtStrategy = "utbot" | "supertrend" | "divergence" | "mrc" | "harmonic" | "forecast";
+export type BtStrategy = "utbot" | "supertrend" | "divergence" | "mrc" | "harmonic" | "forecast" | "cipher";
 
 /**
  * Extra entry check, e.g. the Volatility Stop trend filter: given the last
@@ -88,8 +89,24 @@ function forecastSignals(c: Candle[]): Array<1 | -1 | 0> {
   return v;
 }
 
-function trendSignals(strategy: "utbot" | "supertrend" | "forecast", c: Candle[]): TrendSignals {
+function trendSignals(strategy: "utbot" | "supertrend" | "forecast" | "cipher", c: Candle[]): TrendSignals {
   const s = config.strategy;
+  if (strategy === "cipher") {
+    // Same rules as live (strategy.ts cipherSignal): signal on a finished candle, exit on the next opposite one.
+    const w = computeWaveTrend(c);
+    const div = s.cipher.entry === "divergence";
+    const up = div ? w.bullDiv : w.buy;
+    const down = div ? w.bearDiv : w.sell;
+    const pct = s.cipher.stopPct / 100;
+    return {
+      signal: (i) => (up[i] ? 1 : down[i] ? -1 : 0),
+      line: (_i, side) => (side === 1 ? -Infinity : Infinity),
+      exitLong: (i) => down[i],
+      exitShort: (i) => up[i],
+      stopFor: (_i, side, entry) => (side === 1 ? entry * (1 - pct) : entry * (1 + pct)),
+      warmup: 99, // live needs 100 finished candles
+    };
+  }
   if (strategy === "forecast") {
     const f = forecastSignals(c);
     const pct = s.forecast.stopPct / 100;
@@ -144,7 +161,7 @@ export interface VStopExit {
   tpFraction?: number;
 }
 
-function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forecast", c: Candle[], hist: number[], minMult: number, allow: Allow, vx?: VStopExit): BtTrade[] {
+function simulateTrend(market: string, strategy: "utbot" | "supertrend" | "forecast" | "cipher", c: Candle[], hist: number[], minMult: number, allow: Allow, vx?: VStopExit): BtTrade[] {
   const sig = trendSignals(strategy, c);
   const trades: BtTrade[] = [];
   const fee = takerFee();

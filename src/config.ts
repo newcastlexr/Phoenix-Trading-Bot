@@ -65,6 +65,7 @@ export const config = {
     mrc: strEnv("MRC_INTERVAL", ""),
     harmonic: strEnv("HARMONIC_INTERVAL", ""),
     forecast: strEnv("FORECAST_INTERVAL", ""),
+    cipher: strEnv("CIPHER_INTERVAL", ""),
   } as Record<string, string>,
   candleLookback: numEnv("CANDLE_LOOKBACK", 200),
   // Timezone for the candle times quoted in decision logs / Discord, so a
@@ -194,6 +195,14 @@ export const config = {
     // FORECAST_ENTRY_WITHIN candles, short when it's a TOP; exit (and
     // reverse) when a fresh forecast says the opposite; safety stop
     // FORECAST_STOP_PCT from entry. Refit on every finished candle.
+    // VuManChu Cipher B (owner's choice, 2026-11-16, from the backtest:
+    // 15m circles, exit on the opposite signal, with the trend filter).
+    // CIPHER_ENTRY: circles (buy/sell circles) or divergence (divergence
+    // dots); exits on the next opposite signal of the same kind; fixed stop.
+    cipher: {
+      entry: (strEnv("CIPHER_ENTRY", "circles").toLowerCase() === "divergence" ? "divergence" : "circles") as "circles" | "divergence",
+      stopPct: numEnv("CIPHER_STOP_PCT", 5),
+    },
     forecast: {
       lookback: numEnv("FORECAST_LOOKBACK", 100),
       sines: numEnv("FORECAST_SINES", 5),
@@ -293,16 +302,16 @@ function oneOf<T extends string>(value: string, allowed: readonly T[], fallback:
   return allowed.find((a) => a.toLowerCase() === value.toLowerCase()) ?? fallback;
 }
 
-function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast"> {
+function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher"> {
   const v = raw.trim().toLowerCase();
   if (v === "" || v === "off" || v === "false" || v === "none") return [];
-  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast"];
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast"] as const;
+  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher"];
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher"] as const;
   return [...new Set(v.split(",").map((x) => x.trim()).filter((x): x is (typeof known)[number] => (known as readonly string[]).includes(x)))];
 }
 
-function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast"> {
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast"] as const;
+function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher"> {
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher"] as const;
   const list = raw
     .toLowerCase()
     .split(",")
@@ -328,6 +337,8 @@ export function candlesNeeded(): number {
   // The harmonic engine analyzes the last 1000 candles, like the indicator.
   if (s.strategies.includes("harmonic")) n = Math.max(n, 1000);
   if (s.strategies.includes("forecast")) n = Math.max(n, s.forecast.lookback + 20);
+  // WaveTrend settles within ~100 candles; 300 leaves room for divergences.
+  if (s.strategies.includes("cipher")) n = Math.max(n, 300);
   return Math.ceil(n);
 }
 
