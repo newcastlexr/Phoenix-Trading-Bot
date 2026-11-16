@@ -355,6 +355,8 @@ async function runCycleInner(vulcan: VulcanClient) {
               const tpPct = config.strategy.vstop.exitTpPct;
               const tp = tpPct > 0 ? currentPrice * (1 + ((long ? 1 : -1) * tpPct) / 100) : undefined;
               // One target (like MRC): partial = final = the whole position.
+              // The strategy's own "Exits when... safety stop..." sentence no longer applies.
+              d = { ...d, reason: d.reason.replace(/\. Exits when a finished candle closes back [^.]*?(?:at \$[\d.]+)?(?=\.|$)/, "") };
               d = { ...d, stopLossPrice: currentPrice * (1 - ((long ? 1 : -1) * pct) / 100), partialTakeProfitPrice: tp, finalTakeProfitPrice: tp };
             }
           }
