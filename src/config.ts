@@ -50,7 +50,9 @@ export const config = {
   // docs.phoenix.trade's agent runtime contract, not guessed.
   markets: strEnv("MARKETS", "SOL")
     .split(",")
-    .map((s) => s.trim().toUpperCase()),
+    .map((s) => s.trim().toUpperCase())
+    // a stray comma ("AMD,,HOOD" or a trailing ",") used to add a blank market that failed every minute
+    .filter((s, i, all) => s !== "" && all.indexOf(s) === i),
 
   // Candle timeframe used for signal evaluation. Must be one of Vulcan's
   // enumerated intervals: 1m, 5m, 15m, 1h, 4h, 1d.

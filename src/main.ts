@@ -269,6 +269,7 @@ async function runCycleInner(vulcan: VulcanClient) {
   // --- 4. Look for new entries, if the breaker isn't tripped ---
   if (circuitBreaker.isTripped()) return;
 
+  let spentThisCycleUsd = 0;
   for (const market of config.markets) {
     // Where a failure happened: reading market data / deciding, or placing the order.
     let stage: "checking" | "ordering" = "checking";
@@ -400,6 +401,8 @@ async function runCycleInner(vulcan: VulcanClient) {
             ? livePositions.reduce((sum, p) => sum + (p.collateralUsd ?? 0), 0) +
               openPositions.filter((p) => !livePositions.some((l) => l.market === p.market)).reduce((sum, p) => sum + p.collateralUsd, 0)
             : undefined,
+        freeCollateralUsd:
+          config.mode === "live" && vulcan.freeCollateralUsd !== null ? vulcan.freeCollateralUsd - spentThisCycleUsd : undefined,
       });
 
       if (!sizing.allowed) {
@@ -440,6 +443,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       // Mirrors the same notional/MAX_LEVERAGE math vulcanClient.openPosition
       // uses to size the actual --collateral flag in live mode.
       const collateralUsd = marginForNotional(sizing.sizeUsd!);
+      spentThisCycleUsd += collateralUsd;
 
       const position: OpenPosition = {
         market,
@@ -512,6 +516,19 @@ async function runCycleInner(vulcan: VulcanClient) {
             `⚠️ **${market}: can't read market data from Phoenix** -- failed ${n} checks in a row, so the bot can't look for trades there until it works again. Nothing was traded. Last error: ${message.slice(0, 400)}`
           );
         }
+        continue;
+      }
+      // Not enough free cash (it's posted as margin on open trades): not a fault -- remember what's
+      // free so the next sizing fits it, and wait quietly instead of alerting every minute.
+      const cash = /Insufficient parent collateral: need (\d+) but have (\d+) quote lots/.exec(message);
+      if (cash) {
+        vulcan.noteRefusedFreeCollateral(Number(cash[2]) / 1e6);
+        logDecision({
+          market,
+          action: "hold",
+          inputs: { currentPrice: undefined },
+          reasoning: `Signal valid, but only $${(Number(cash[2]) / 1e6).toFixed(2)} of free cash in the account (needed $${(Number(cash[1]) / 1e6).toFixed(2)}) -- the rest is posted as margin on open trades`,
+        });
         continue;
       }
       logger.error("Entry failed for this market -- moving on to the next", { market, error: message });

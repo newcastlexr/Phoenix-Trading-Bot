@@ -13,6 +13,8 @@ export interface SizingInput {
    * tracking too); otherwise the tracked positions' recorded collateral.
    */
   committedMarginUsd?: number;
+  /** Cash still free to post as margin (live mode); the trade's margin must fit in it. */
+  freeCollateralUsd?: number | null;
 }
 
 export interface SizingResult {
@@ -103,12 +105,23 @@ export function sizePosition(input: SizingInput): SizingResult {
   const currentExposureUsd = openPositions.reduce((sum, p) => sum + p.size * p.entryPrice, 0);
   const roomUnderLeverageUsd = equityUsd * leverage - currentExposureUsd;
 
-  const sizeUsd = Math.min(riskBasedSizeUsd, roomUnderTotalExposureUsd, roomUnderAssetExposureUsd, roomUnderLeverageUsd);
+  // Phoenix refuses an order whose margin is more than the free cash in the
+  // account ("Insufficient parent collateral"). Keep 2% back for rounding.
+  const free = input.freeCollateralUsd;
+  const roomUnderFreeCashUsd = free === undefined || free === null ? Infinity : (Math.max(0, free) * 0.98) / perNotional;
+
+  const sizeUsd = Math.min(riskBasedSizeUsd, roomUnderTotalExposureUsd, roomUnderAssetExposureUsd, roomUnderLeverageUsd, roomUnderFreeCashUsd);
 
   if (sizeUsd <= 0) {
     return {
       allowed: false,
       reason: "No room left for this market under the exposure/leverage caps",
+    };
+  }
+  if (sizeUsd < r.minTradeUsd && sizeUsd === roomUnderFreeCashUsd) {
+    return {
+      allowed: false,
+      reason: `Only $${Math.max(0, free ?? 0).toFixed(2)} of free cash in the account -- the rest is posted as margin on open trades. Too little for the $${r.minTradeUsd} minimum trade; waits until a trade closes`,
     };
   }
   if (sizeUsd < r.minTradeUsd) {

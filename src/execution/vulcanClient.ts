@@ -238,6 +238,21 @@ export function parsePositionList(data: unknown): LivePosition[] {
 }
 
 export class VulcanClient {
+  /**
+   * Cash in the main account that a NEW isolated position can draw on
+   * (USDC), from the latest margin status -- or from Phoenix's own
+   * "Insufficient parent collateral ... have N quote lots" refusal. Equity
+   * counts money already posted as margin and unrealized profit, neither
+   * of which can fund a new trade. null = unknown.
+   */
+  freeCollateralUsd: number | null = null;
+  /** Phoenix's own figure from a refused order: trusted over margin status for 10 minutes. */
+  private refusedFree: { usd: number; at: number } | null = null;
+  noteRefusedFreeCollateral(usd: number): void {
+    this.refusedFree = { usd, at: Date.now() };
+    this.freeCollateralUsd = usd;
+  }
+
   private get isLive(): boolean {
     return config.mode === "live";
   }
@@ -314,6 +329,11 @@ export class VulcanClient {
       // sizing) needs. Keeping the original guessed names as a fallback in
       // case a future vulcan version adds one of them back.
       const equity = firstDefined(data.portfolio_value, data.equity, data.account_equity, data.total_equity, data.effective_collateral);
+      const free = firstDefined(data.collateral_balance, data.free_collateral, data.available_collateral);
+      if (free !== undefined && Number.isFinite(Number(free))) this.freeCollateralUsd = Number(free);
+      const r = this.refusedFree;
+      if (r && Date.now() - r.at < 10 * 60 * 1000)
+        this.freeCollateralUsd = this.freeCollateralUsd === null ? r.usd : Math.min(this.freeCollateralUsd, r.usd);
       if (equity === undefined) throw new Error(`Unexpected margin status shape: ${JSON.stringify(data)}`);
       return livePositions ? totalAccountValueUsd(Number(equity), livePositions) : Number(equity);
     } else {
