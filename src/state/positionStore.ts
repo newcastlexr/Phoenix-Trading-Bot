@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import type { OpenPosition } from "../types.js";
 import { logger } from "../logger.js";
 import { config } from "../config.js";
+import { notifyDiscord } from "../notify/discord.js";
 
 /**
  * Where this process's own view of open positions is persisted, so a
@@ -63,12 +64,17 @@ export function loadPositions(): OpenPosition[] {
   }
 }
 
+let lastSaveAlertAt = 0;
+
 export function savePositions(positions: OpenPosition[]): void {
   try {
     writeFileSync(STATE_FILE, JSON.stringify(positions, null, 2));
   } catch (err) {
-    logger.error("Failed to persist position state -- a restart before this succeeds would lose track of open positions", {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    const error = err instanceof Error ? err.message : String(err);
+    logger.error("Failed to persist position state -- a restart before this succeeds would lose track of open positions", { error });
+    if (Date.now() - lastSaveAlertAt > 60 * 60 * 1000) {
+      lastSaveAlertAt = Date.now();
+      void notifyDiscord(`⚠️ **Bot couldn't save its open positions** (${error}). If it restarts now it will lose track of them. Check the Render logs / disk space.`);
+    }
   }
 }

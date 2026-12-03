@@ -22,6 +22,7 @@ import {
 } from "./strategy.js";
 import { loadPositions, savePositions } from "./state/positionStore.js";
 import { notifyDiscord } from "./notify/discord.js";
+import { guardDisk } from "./diskGuard.js";
 import { runBacktestOnceInBackground } from "./autoBacktest.js";
 import { vstopLabel, vstopTrend } from "./vstopFilter.js";
 import { momentumCheck } from "./momentumFilter.js";
@@ -50,6 +51,9 @@ const checkFailures = new Map<string, number>();
 const vstopWarned = new Set<string>();
 
 async function main() {
+  // Before anything writes to ~/.vulcan: make room if a log has filled the disk.
+  guardDisk();
+  setInterval(guardDisk, 15 * 60 * 1000).unref();
   const vulcan = new VulcanClient();
   await vulcan.ensureReady();
   releasePositionsWithInvalidTargets();
