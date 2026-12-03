@@ -1,3 +1,4 @@
+import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle } from "./journal.js";
 import { config, intervalFor, withInterval } from "./config.js";
 import { logger, logDecision } from "./logger.js";
 import { VulcanClient, type LivePosition } from "./execution/vulcanClient.js";
@@ -84,11 +85,22 @@ async function main() {
  * what the next restart should remember, so this can't be skipped just
  * because runCycleInner exited through one of its several return points.
  */
+// For the trade journal: the latest account value and Phoenix's open positions.
+let cycleEquityUsd: number | null = null;
+let cycleLive: Array<{ market: string; unrealizedPnlUsd: number }> = [];
+
 async function runCycle(vulcan: VulcanClient) {
   try {
     await runCycleInner(vulcan);
   } finally {
     savePositions(openPositions);
+    if (cycleEquityUsd !== null) {
+      try {
+        journalCycle(cycleEquityUsd, config.mode === "live" ? vulcan.freeCollateralUsd : null, openPositions, new Map(cycleLive.map((l) => [l.market, l.unrealizedPnlUsd])));
+      } catch (err) {
+        logger.warn("Trade journal update failed", { error: err instanceof Error ? err.message : String(err) });
+      }
+    }
   }
 }
 
@@ -102,6 +114,8 @@ async function runCycleInner(vulcan: VulcanClient) {
 
   // --- 2. Equity + circuit breaker check ---
   const equityUsd = await vulcan.getEquityUsd(livePositions); // main account + isolated positions
+  cycleEquityUsd = equityUsd;
+  cycleLive = livePositions;
   circuitBreaker.recordEquity(equityUsd);
   const justTripped = circuitBreaker.check();
 
@@ -127,6 +141,7 @@ async function runCycleInner(vulcan: VulcanClient) {
   // still holds.
   for (const pos of [...openPositions]) {
     const currentPrice = await vulcan.getCurrentPrice(pos.market);
+    journalPrice(pos.market, currentPrice);
 
     if (config.mode === "live") {
       // Live: both take-profit stages are real orders on Phoenix (placed at
@@ -197,6 +212,7 @@ async function runCycleInner(vulcan: VulcanClient) {
         } else {
           const reduceSizeUsd = reduceTokens * currentPrice;
           await vulcan.reducePosition(pos.market, pos.side, reduceSizeUsd);
+          journalLeg(pos, currentPrice, reduceTokens, "take-profit", "partial take-profit");
           pos.partialTaken = true;
           logger.info("Partial take-profit hit -- recovered collateral + profit share, letting the rest ride", {
             market: pos.market,
@@ -461,6 +477,7 @@ async function runCycleInner(vulcan: VulcanClient) {
         ...(decision.maxHoldMs !== undefined ? { deadline: Date.now() + decision.maxHoldMs } : {}),
       };
       openPositions.push(position);
+      journalOpen(position);
       if (decision.strategy && decision.signalTime !== undefined) signalActed.set(`${decision.strategy}:${market}`, decision.signalTime);
 
       // Live: put both take-profit stages on Phoenix right away, sized from
@@ -575,6 +592,7 @@ async function reconcilePositions(vulcan: VulcanClient) {
           ? `🏁 **${pos.market} ${pos.side === "bid" ? "long" : "short"} closed on Phoenix** -- its final take-profit or its stop-loss filled. Check phoenix.trade for the fill price.`
           : `⚠️ **${pos.market} ${pos.side === "bid" ? "long" : "short"} closed on its own** -- no longer open per vulcan, most likely the on-chain stop-loss firing. Worth checking phoenix.trade to see where it landed.`
       );
+      journalClosedOnPhoenix(pos);
       removePosition(pos);
       continue;
     }
@@ -592,6 +610,7 @@ async function reconcilePositions(vulcan: VulcanClient) {
       // first take-profit order filled -- nothing else announces that.
       if (pos.nativeTakeProfit && !pos.partialTaken && reportedSize < pos.size) {
         pos.partialTaken = true;
+        journalPartialOnPhoenix(pos, pos.size - reportedSize);
         void notifyDiscord(
           `🟡 **${pos.market} first take-profit filled on Phoenix** -- ${+(pos.size - reportedSize).toPrecision(6)} sold, ${+reportedSize.toPrecision(6)} left riding to the second target.`
         );
@@ -640,6 +659,7 @@ async function flattenPosition(vulcan: VulcanClient, pos: OpenPosition, reason: 
   void notifyDiscord(
     `🔴 **Closed ${pos.market} ${pos.side === "bid" ? "long" : "short"}** @ $${currentPrice} -- ${pnlUsd >= 0 ? "profit" : "loss"} ~$${Math.abs(pnlUsd).toFixed(2)} on this leg. ${reason}`
   );
+  journalClose(pos, currentPrice, exitKind(reason), reason);
   removePosition(pos);
 }
 
@@ -738,6 +758,17 @@ function releasePositionsWithInvalidTargets() {
     );
   }
   if (released) savePositions(openPositions);
+}
+
+/** What kind of exit a close reason describes, for the dashboard. */
+function exitKind(reason: string): string {
+  const r = reason.toLowerCase();
+  if (r.includes("circuit breaker")) return "circuit breaker";
+  if (r.includes("time limit")) return "time limit";
+  if (r.includes("stop-loss") || r.includes("stop loss")) return "stop";
+  if (r.includes("take-profit") || r.includes("taking profit")) return "take-profit";
+  if (r.includes("volatility stop") && r.includes("flipped")) return "trend flip";
+  return "signal";
 }
 
 function removePosition(pos: OpenPosition) {
