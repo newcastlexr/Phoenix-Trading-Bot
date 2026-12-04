@@ -24,6 +24,10 @@ const SWEEP_ARGS = ["1h", "5"];
 // VuManChu Cipher B signals test (posted once per id). Args: intervals, stop %.
 const CIPHER_RUN_ID = "2026-11-16-cipher-b-5m-15m";
 const CIPHER_ARGS = ["5m,15m", "5"];
+// Anchored VWAP Pullback (PhenLabs) test: runs once even with BACKTEST_ON_START=false
+// (owner asked for it after turning the regular backtests off). AVPT_TEST=false skips it.
+const AVPT_RUN_ID = "2026-12-04-avpt";
+const AVPT_ARGS = ["15m,1h,4h"];
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
@@ -128,7 +132,9 @@ export function runBacktestOnceInBackground(): void {
     process.env.BACKTEST_ON_START !== "false" && !existsSync(sweepMarker);
   const cipherMarker = join(markerDir, `cipher-posted-${CIPHER_RUN_ID}`);
   const cipher = process.env.BACKTEST_ON_START !== "false" && !existsSync(cipherMarker);
-  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher) return;
+  const avptMarker = join(markerDir, `avpt-posted-${AVPT_RUN_ID}`);
+  const avpt = process.env.AVPT_TEST !== "false" && !existsSync(avptMarker);
+  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher && !avpt) return;
   running = true;
 
   const script = join(dirname(fileURLToPath(import.meta.url)), "backtest.js");
@@ -237,6 +243,20 @@ export function runBacktestOnceInBackground(): void {
         if (r.err) await notifyDiscord(`⚠️ **Cipher B test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
         mkdirSync(markerDir, { recursive: true });
         writeFileSync(cipherMarker, new Date().toISOString());
+      }
+      if (avpt) {
+        logger.info("Running the Anchored VWAP Pullback test in the background; results go to Discord");
+        const r = await runChild(join(dirname(fileURLToPath(import.meta.url)), "avptTest.js"), AVPT_ARGS, process.env);
+        if (r.out) {
+          logger.info(`Anchored VWAP Pullback test results:\n${r.out}`);
+          await notifyDiscord(
+            "🧪 **Anchored VWAP Pullback (PhenLabs) -- backtest** -- each of the six profiles on 15m, 1h and 4h, two ways to take profit, with and without your Volatility Stop trend filter, fees included. Replayed on past candles only; no trades were placed."
+          );
+          for (const chunk of discordChunks(r.out)) await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        if (r.err) await notifyDiscord(`⚠️ **Anchored VWAP Pullback test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(avptMarker, new Date().toISOString());
       }
     } catch (e) {
       logger.warn("Couldn't post backtest results", {
