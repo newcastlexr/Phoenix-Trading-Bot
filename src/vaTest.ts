@@ -32,14 +32,15 @@ const SETUPS: Array<{ iv: string; period: "day" | "week" }> = [
   { iv: "1h", period: "day" },
   { iv: "15m", period: "day" },
 ];
-type Target = "poc" | "edge";
+type Target = "poc" | "edge" | "split"; // split = half at the POC, the rest at the opposite line
 // Stop beyond the line: a % of price ("pct"), or a share of the value area's width ("width").
 export type StopRule = { kind: "pct" | "width"; v: number };
 const VARIANTS: Array<{ target: Target; stop: StopRule; label: string }> = [
-  { target: "poc", stop: { kind: "pct", v: 1 }, label: "target POC, stop 1% past the line (your setup)" },
-  { target: "poc", stop: { kind: "width", v: 0.25 }, label: "target POC, stop 25% of the value area past the line" },
-  { target: "poc", stop: { kind: "width", v: 0.5 }, label: "target POC, stop 50% of the value area past the line" },
-  { target: "edge", stop: { kind: "pct", v: 1 }, label: "target opposite line, stop 1% past the line" },
+  { target: "edge", stop: { kind: "pct", v: 1 }, label: "exit OPPOSITE LINE, stop 1% past the line (your setup)" },
+  { target: "edge", stop: { kind: "width", v: 0.25 }, label: "exit OPPOSITE LINE, stop 25% of the value area" },
+  { target: "edge", stop: { kind: "width", v: 0.5 }, label: "exit OPPOSITE LINE, stop 50% of the value area" },
+  { target: "split", stop: { kind: "pct", v: 1 }, label: "HALF at POC + rest at opposite line, stop 1%" },
+  { target: "poc", stop: { kind: "pct", v: 1 }, label: "exit POC, stop 1%" },
 ];
 
 const money = (x: number) => `${x < 0 ? "-" : "+"}$${Math.abs(x).toFixed(2)}`;
@@ -67,12 +68,13 @@ export function simulateVa(
   const trades: BtTrade[] = [];
   const widths: number[] = [];
   let wide = 0;
-  let pos: { side: 1 | -1; entry: number; stop: number; tp: number; at: number } | null = null;
+  let pos: { side: 1 | -1; entry: number; stop: number; tp: number; tp2: number | null; half: number | null; at: number } | null = null;
   let where: -1 | 0 | 1 | null = null; // last close vs the value area: below / inside / above
   let armed: 0 | 1 | -1 = 0; // the one order waiting after a re-entry
   const exit = (px: number, i: number, why: BtTrade["exit"], fee: number) => {
     const p = pos!;
-    trades.push({ market, side: p.side, entryTime: c[p.at].time, exitTime: c[i].time, ret: (p.side * (px - p.entry)) / p.entry - maker - fee, mult: 1, exit: why });
+    const ret = (p.side * (px - p.entry)) / p.entry - maker - fee;
+    trades.push({ market, side: p.side, entryTime: c[p.at].time, exitTime: c[i].time, ret: p.half === null ? ret : 0.5 * p.half + 0.5 * ret, mult: 1, exit: why });
     pos = null;
   };
   for (let i = 1; i < c.length; i++) {
@@ -97,9 +99,14 @@ export function simulateVa(
       const stopHit = longSide ? k.low <= held.stop : k.high >= held.stop;
       const gap = longSide ? k.open <= held.stop : k.open >= held.stop;
       if (stopHit) exit(gap ? k.open : held.stop, i, "stop", taker);
-      else if (longSide ? k.high >= held.tp : k.low <= held.tp) {
-        const through = longSide ? k.open >= held.tp : k.open <= held.tp;
-        exit(through ? k.open : held.tp, i, "take-profit", maker);
+      else {
+        const reached = (px: number) => (longSide ? k.high >= px : k.low <= px);
+        const fillAt = (px: number) => ((longSide ? k.open >= px : k.open <= px) ? k.open : px);
+        if (held.tp2 !== null && held.half === null && reached(held.tp)) {
+          held.half = (held.side * (fillAt(held.tp) - held.entry)) / held.entry - 2 * maker; // half off at the POC
+          held.tp = held.tp2;
+        }
+        if (reached(held.tp)) exit(fillAt(held.tp), i, "take-profit", maker);
       }
       continue;
     }
@@ -113,14 +120,15 @@ export function simulateVa(
     const line = side === 1 ? lv.val : lv.vah;
     const entry = side === 1 ? Math.min(k.open, line) : Math.max(k.open, line);
     const stop = line - side * (stopRule.kind === "pct" ? (line * stopRule.v) / 100 : stopRule.v * width);
-    const tp = target === "poc" ? lv.poc : side === 1 ? lv.vah : lv.val;
+    const edge = side === 1 ? lv.vah : lv.val;
+    const tp = target === "edge" ? edge : lv.poc;
     if (side * (tp - entry) <= 0 || side * (entry - stop) <= 0) continue;
     if (stopPastLiquidation(entry, stop)) {
       wide++;
       continue;
     }
     widths.push((100 * width) / entry);
-    pos = { side, entry, stop, tp, at: i };
+    pos = { side, entry, stop, tp, tp2: target === "split" ? edge : null, half: null, at: i };
     // Fill candle: only the stop is checked (worst case).
     if (side === 1 ? k.low <= stop : k.high >= stop) exit(stop, i, "stop", taker);
   }
@@ -146,7 +154,7 @@ async function main() {
   out.push(
     `VALUE AREA RANGE (your AAVP idea): levels from the PREVIOUS finished day/week's volume profile (70% value area). Only while the last candle closed inside the value area: limit buy at the low line, limit sell at the high line. $${MARGIN} per trade at ${config.risk.maxLeverage}x, fees included (maker on limit fills).`
   );
-  out.push("Exit at the red POC line (or the opposite white line, for comparison). Stops: 1% past the line, or 25%/50% of the value area's width past it. 'Wide' = skipped, stop past liquidation.");
+  out.push("Main exit: the OPPOSITE white line. Compared with half at the red POC line + rest at the opposite line, and all at the POC. Stops: 1% past the line, or 25%/50% of the value area's width past it. 'Wide' = skipped, stop past liquidation.");
   for (const { iv, period } of SETUPS) {
     const base = vstopBaseInterval(iv);
     const data: Array<{ market: string; c: Candle[]; prof: Array<Profile | null>; t: Array<boolean | null> }> = [];
@@ -177,7 +185,7 @@ async function main() {
     const mid = first + (last - first) / 2;
     const periods = Math.round((last - first) / (period === "day" ? 86400 : 604800));
     out.push(
-      `${iv} candles, ${period.toUpperCase()}LY profile, ${day(first)} to ${day(last)} (~${periods} ${period}s), ${usable.length} markets. Trend filter = ${withInterval(iv, () => vstopLabel(iv))}.`
+      `${iv} candles, ${period === "day" ? "DAILY" : "WEEKLY"} profile, ${day(first)} to ${day(last)} (~${periods} ${period}s), ${usable.length} markets. Trend filter = ${withInterval(iv, () => vstopLabel(iv))}.`
     );
     const rows: Array<{ name: string; net: number; both: boolean }> = [];
     for (const { target, stop: sr, label } of VARIANTS) {
