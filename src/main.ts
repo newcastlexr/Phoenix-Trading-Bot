@@ -13,6 +13,7 @@ import {
   evaluateCipherEntry,
   cipherExitReason,
   evaluateValueAreaEntry,
+  evaluateStPullbackEntry,
   forecastExitReason,
   evaluateSupertrendEntry,
   evaluateUtBotEntry,
@@ -253,7 +254,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       continue;
     }
     // Mean Reversion Channel, harmonic and value-area trades exit only at their take-profits, stop or time limit.
-    if (pos.strategy === "mrc" || pos.strategy === "harmonic" || pos.strategy === "valuearea") continue;
+    if (pos.strategy === "mrc" || pos.strategy === "harmonic" || pos.strategy === "valuearea" || pos.strategy === "stpullback") continue;
     // Each strategy's exits read its own candle size (SUPERTREND_INTERVAL etc.).
     const posInterval = intervalFor(pos.strategy);
     const candles = await vulcan.getRecentCandles(pos.market, undefined, posInterval);
@@ -355,10 +356,12 @@ async function runCycleInner(vulcan: VulcanClient) {
                       ? evaluateCipherEntry(market, candles, currentPrice)
                       : strat === "valuearea"
                         ? evaluateValueAreaEntry(market, candles, currentPrice)
+                        : strat === "stpullback"
+                          ? evaluateStPullbackEntry(market, candles, currentPrice)
                         : evaluateEntry(market, candles, currentPrice)
         );
         if (d.action !== "hold" && d.signalTime !== undefined && signalActed.get(`${strat}:${market}`) === d.signalTime) {
-          const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : strat === "harmonic" ? "harmonic pattern" : strat === "forecast" ? "forecast signal" : strat === "cipher" ? "Cipher B signal" : strat === "valuearea" ? "value-area re-entry (one trade each)" : "Supertrend flip";
+          const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : strat === "harmonic" ? "harmonic pattern" : strat === "forecast" ? "forecast signal" : strat === "cipher" ? "Cipher B signal" : strat === "valuearea" ? "value-area re-entry (one trade each)" : strat === "stpullback" ? "Supertrend pullback (one trade per flip)" : "Supertrend flip";
           d = { market, action: "hold", reason: `Already traded this ${what}` };
         }
         // Momentum filter: skip entries with weak MACD momentum (the backtest's "skip" lines).
@@ -371,7 +374,8 @@ async function runCycleInner(vulcan: VulcanClient) {
         }
         // Volatility Stop trend filter: longs only in its uptrend, shorts only in its downtrend.
         const ridesLine = (config.strategy.vstop.exit as string[]).includes(strat);
-        if (d.action !== "hold" && (config.strategy.vstop.filter.includes(strat) || ridesLine)) {
+        // The Supertrend pullback was tested only with the trend filter, so it always uses it.
+        if (d.action !== "hold" && (config.strategy.vstop.filter.includes(strat) || ridesLine || strat === "stpullback")) {
           const f = await vstopTrend(vulcan, market, undefined, iv);
           const long = d.action === "enter_long";
           if (!f.ok) {
@@ -459,6 +463,8 @@ async function runCycleInner(vulcan: VulcanClient) {
             ? `safety stop $${+decision.stopLossPrice!.toPrecision(6)} (${decision.strategy === "utbot" ? `${config.strategy.utbotStopAtr} ATR past the UT Bot trailing stop` : decision.strategy === "forecast" ? `${config.strategy.forecast.stopPct}% from entry` : decision.strategy === "cipher" ? `${config.strategy.cipher.stopPct}% from entry` : `${config.strategy.supertrendStopAtr} ATR past the Supertrend line`}), no take-profit -- exits on the opposite signal`
             : decision.strategy === "mrc"
               ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.mrc.stopPct}% from entry), take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (inner line)`
+            : decision.strategy === "stpullback"
+              ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.stPullback.stop} Fib), take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (-${config.strategy.stPullback.tp} extension)`
             : decision.strategy === "valuearea"
               ? `stop $${+decision.stopLossPrice!.toPrecision(6)}, take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (opposite value-area line)`
               : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`

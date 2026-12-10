@@ -181,6 +181,11 @@ export function journalOpenTrade(market: string, side: "bid" | "ask"): { t: JTra
   return null;
 }
 
+/** Was the bot in a trade on this market at any moment between tFrom and tTo (unix seconds)? */
+export function journalInTradeBetween(market: string, tFrom: number, tTo: number): boolean {
+  return j.trades.some((t) => t.market === market && t.openedAt < tTo && (t.closedAt === undefined || t.closedAt >= tFrom));
+}
+
 /** A position the bot just opened. */
 export function journalOpen(p: OpenPosition) {
   const t = findOpen(p);

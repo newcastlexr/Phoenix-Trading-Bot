@@ -70,6 +70,8 @@ export const config = {
     cipher: strEnv("CIPHER_INTERVAL", ""),
     // Value-area range: 1h unless set (the backtest's best candle size).
     valuearea: strEnv("VA_INTERVAL", "1h"),
+    // Supertrend pullback: 1h unless set (the backtest's best candle size).
+    stpullback: strEnv("STPB_INTERVAL", "1h"),
   } as Record<string, string>,
   candleLookback: numEnv("CANDLE_LOOKBACK", 200),
   // Timezone for the candle times quoted in decision logs / Discord, so a
@@ -218,6 +220,20 @@ export const config = {
       period: (strEnv("VA_PERIOD", "day").toLowerCase() === "week" ? "week" : "day") as "day" | "week",
       stopWidth: numEnv("VA_STOP_WIDTH", 0.5),
     },
+    // Supertrend pullback (owner's Fib idea, 2026-12-10). After a finished
+    // candle closes through the Supertrend line (SUPERTREND_ATR_LENGTH /
+    // SUPERTREND_MULTIPLIER), measure the swing -- stretches of closes
+    // above/below the STPB_SWING_SMA -- and enter when price pulls back to
+    // the STPB_ENTRY Fib level (0.5); stop at STPB_STOP (0.886), take-profit
+    // at the -STPB_TP extension (-0.618). Waits STPB_WAIT candles (24) or
+    // until an opposite flip. Always behind the Volatility Stop trend filter.
+    stPullback: {
+      swingSma: Math.max(2, Math.round(numEnv("STPB_SWING_SMA", 36))),
+      entry: numEnv("STPB_ENTRY", 0.5),
+      stop: numEnv("STPB_STOP", 0.886),
+      tp: numEnv("STPB_TP", 0.618),
+      wait: Math.max(1, Math.round(numEnv("STPB_WAIT", 24))),
+    },
     forecast: {
       lookback: numEnv("FORECAST_LOOKBACK", 100),
       sines: numEnv("FORECAST_SINES", 5),
@@ -317,16 +333,16 @@ function oneOf<T extends string>(value: string, allowed: readonly T[], fallback:
   return allowed.find((a) => a.toLowerCase() === value.toLowerCase()) ?? fallback;
 }
 
-function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea"> {
+function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea" | "stpullback"> {
   const v = raw.trim().toLowerCase();
   if (v === "" || v === "off" || v === "false" || v === "none") return [];
-  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea"];
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea"] as const;
+  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea", "stpullback"];
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea", "stpullback"] as const;
   return [...new Set(v.split(",").map((x) => x.trim()).filter((x): x is (typeof known)[number] => (known as readonly string[]).includes(x)))];
 }
 
-function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea"> {
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea"] as const;
+function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea" | "stpullback"> {
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea", "stpullback"] as const;
   const list = raw
     .toLowerCase()
     .split(",")
@@ -355,6 +371,7 @@ export function candlesNeeded(): number {
   // WaveTrend settles within ~100 candles; 300 leaves room for divergences.
   if (s.strategies.includes("cipher")) n = Math.max(n, 300);
   // Value area: two full days/weeks of its own candles (the finished one plus the current).
+  if (s.strategies.includes("stpullback")) n = Math.max(n, 300);
   if (s.strategies.includes("valuearea")) {
     const per = (s.valueArea.period === "week" ? 604800 : 86400) / intervalSecondsOf(intervalFor("valuearea"));
     n = Math.max(n, Math.min(2000, Math.ceil(2 * per + 10)));

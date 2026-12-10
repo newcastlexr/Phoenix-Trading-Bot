@@ -7,6 +7,8 @@ import { computeMrc, type MrcPoint } from "./indicators/mrc.js";
 import { forecastTurns } from "./indicators/forecast.js";
 import { computeWaveTrend } from "./indicators/wavetrend.js";
 import { priorProfiles } from "./indicators/volumeProfile.js";
+import { aboveMa, stretchStarts, swingAt } from "./indicators/swings.js";
+import { journalInTradeBetween } from "./journal.js";
 import { runHpf, HPF_DEFAULTS, HPF_PATTERNS, type HpfMatch, type HpfSettings } from "./indicators/hpf.js";
 import { computeFibLevels, fibExtension } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
@@ -625,5 +627,76 @@ export function evaluateValueAreaEntry(market: string, candles: Candle[], curren
     stopLossPrice: stop,
     partialTakeProfitPrice: target,
     finalTakeProfitPrice: target,
+  };
+}
+
+/**
+ * Supertrend pullback (owner's Fib idea, 2026-12-10) -- the same rules as the
+ * backtest (src/stFibTest.ts, "swings around the SMA"): after the latest
+ * Supertrend flip on a finished candle, the swing is measured by stretches of
+ * closes above/below the SMA (low of the last stretch below -> high of the
+ * stretch above since, for a long). Entry when price comes back to the 0.5
+ * level (STPB_ENTRY) within STPB_WAIT candles of the flip; stop at 0.886,
+ * take-profit at the -0.618 extension. One trade per flip (signalTime = the
+ * flip candle); a pullback that already reached the level on an earlier
+ * candle counts as that flip's chance, taken or missed.
+ */
+export function evaluateStPullbackEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
+  const p = config.strategy.stPullback;
+  const { supertrendAtrLength: len, supertrendMultiplier: mult } = config.strategy;
+  const c = closedCandles(candles, config.candleInterval);
+  const n = c.length;
+  if (n < Math.max(len, p.swingSma) + 5) return { market, action: "hold", reason: "Supertrend pullback: not enough candles yet" };
+  const st = computeSupertrend(c, len, mult);
+  let f = -1;
+  for (let i = n - 1; i > 0; i--) {
+    if (!Number.isNaN(st[i - 1].line) && st[i].up !== st[i - 1].up) {
+      f = i;
+      break;
+    }
+  }
+  if (f < 0) return { market, action: "hold", reason: "Supertrend pullback: no Supertrend flip yet" };
+  const dir: 1 | -1 = st[f].up ? 1 : -1;
+  const long = dir === 1;
+  const age = n - f; // candles since the flip candle closed, counting the one forming now
+  if (age > p.wait) return { market, action: "hold", reason: `Supertrend pullback: last flip (${long ? "green" : "red"}, ${candleTime(c, f)}) is more than ${p.wait} candles old` };
+  // As in the backtest: a flip that came while the bot was already in a trade on this market is skipped.
+  const step = intervalSeconds(config.candleInterval);
+  if (journalInTradeBetween(market, c[f].time, c[f].time + step)) {
+    return { market, action: "hold", reason: `Supertrend pullback: the ${long ? "green" : "red"} flip at ${candleTime(c, f)} came while a trade on ${market} was open -- skipped` };
+  }
+  const side = aboveMa(c, p.swingSma, false);
+  const segStart = stretchStarts(side);
+  const levels = (idx: number) => {
+    const sw = swingAt(c, side, segStart, idx, dir);
+    if (!sw) return null;
+    const r = sw.end - sw.start;
+    return { ...sw, entry: sw.end - p.entry * r, stop: sw.end - p.stop * r, tp: sw.end + p.tp * r };
+  };
+  // Did an earlier candle since the flip already reach the level (as it stood then)?
+  for (let j = f + 1; j < n; j++) {
+    const lv = levels(j - 1);
+    if (lv && (long ? c[j].low <= lv.entry : c[j].high >= lv.entry)) {
+      return { market, action: "hold", reason: `Supertrend pullback: price already came back to the ${p.entry} level (${px(lv.entry)}) on the candle at ${candleTime(c, j)} -- this flip's chance has passed` };
+    }
+  }
+  const lv = levels(n - 1);
+  if (!lv) return { market, action: "hold", reason: `Supertrend pullback: no full swing around the SMA ${p.swingSma} yet` };
+  const swing = `swing ${px(lv.start)} -> ${px(lv.end)} (stretches around the SMA ${p.swingSma})`;
+  if (long ? currentPrice > lv.entry : currentPrice < lv.entry) {
+    return { market, action: "hold", reason: `Supertrend pullback: flipped ${long ? "green" : "red"} at ${candleTime(c, f)}; waiting for price ${px(currentPrice)} to come back to the ${p.entry} level ${px(lv.entry)} -- ${swing}` };
+  }
+  if (long ? currentPrice <= lv.stop : currentPrice >= lv.stop) {
+    return { market, action: "hold", reason: `Supertrend pullback: price ${px(currentPrice)} is already past the stop ${px(lv.stop)} -- skipped` };
+  }
+  return {
+    market,
+    action: long ? "enter_long" : "enter_short",
+    strategy: "stpullback",
+    signalTime: c[f].time,
+    reason: `Supertrend pullback (${config.candleInterval}): flipped ${long ? "green" : "red"} at ${candleTime(c, f)}, and price ${px(currentPrice)} came back to the ${p.entry} Fib level ${px(lv.entry)} of the ${swing}. Stop at ${p.stop} (${px(lv.stop)}); take-profit at -${p.tp} (${px(lv.tp)})`,
+    stopLossPrice: lv.stop,
+    partialTakeProfitPrice: lv.tp,
+    finalTakeProfitPrice: lv.tp,
   };
 }
