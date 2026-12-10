@@ -89,7 +89,7 @@ export interface TradeDecision {
   maxHoldMs?: number;
 }
 
-export type TradeStrategy = "divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher";
+export type TradeStrategy = "divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea";
 
 /** Trend-following strategies: no take-profit, exit on the opposite signal. */
 export function isTrendStrategy(s: TradeStrategy | undefined): boolean {

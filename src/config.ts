@@ -68,6 +68,8 @@ export const config = {
     harmonic: strEnv("HARMONIC_INTERVAL", ""),
     forecast: strEnv("FORECAST_INTERVAL", ""),
     cipher: strEnv("CIPHER_INTERVAL", ""),
+    // Value-area range: 1h unless set (the backtest's best candle size).
+    valuearea: strEnv("VA_INTERVAL", "1h"),
   } as Record<string, string>,
   candleLookback: numEnv("CANDLE_LOOKBACK", 200),
   // Timezone for the candle times quoted in decision logs / Discord, so a
@@ -205,6 +207,17 @@ export const config = {
       entry: (strEnv("CIPHER_ENTRY", "circles").toLowerCase() === "divergence" ? "divergence" : "circles") as "circles" | "divergence",
       stopPct: numEnv("CIPHER_STOP_PCT", 5),
     },
+    // Value-area range (owner's AAVP idea, 2026-12-09). Levels: the previous
+    // finished day's (VA_PERIOD=week: week's) volume profile. A candle that
+    // closes back inside the value area after closing below the low line arms
+    // a long at the low line (above the high line: a short at the high line);
+    // entry when price reaches that line, take-profit at the opposite line,
+    // stop VA_STOP_WIDTH x the value area's width past the line. A close
+    // outside cancels it; one trade per re-entry.
+    valueArea: {
+      period: (strEnv("VA_PERIOD", "day").toLowerCase() === "week" ? "week" : "day") as "day" | "week",
+      stopWidth: numEnv("VA_STOP_WIDTH", 0.5),
+    },
     forecast: {
       lookback: numEnv("FORECAST_LOOKBACK", 100),
       sines: numEnv("FORECAST_SINES", 5),
@@ -304,16 +317,16 @@ function oneOf<T extends string>(value: string, allowed: readonly T[], fallback:
   return allowed.find((a) => a.toLowerCase() === value.toLowerCase()) ?? fallback;
 }
 
-function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher"> {
+function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea"> {
   const v = raw.trim().toLowerCase();
   if (v === "" || v === "off" || v === "false" || v === "none") return [];
-  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher"];
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher"] as const;
+  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea"];
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea"] as const;
   return [...new Set(v.split(",").map((x) => x.trim()).filter((x): x is (typeof known)[number] => (known as readonly string[]).includes(x)))];
 }
 
-function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher"> {
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher"] as const;
+function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea"> {
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea"] as const;
   const list = raw
     .toLowerCase()
     .split(",")
@@ -341,6 +354,11 @@ export function candlesNeeded(): number {
   if (s.strategies.includes("forecast")) n = Math.max(n, s.forecast.lookback + 20);
   // WaveTrend settles within ~100 candles; 300 leaves room for divergences.
   if (s.strategies.includes("cipher")) n = Math.max(n, 300);
+  // Value area: two full days/weeks of its own candles (the finished one plus the current).
+  if (s.strategies.includes("valuearea")) {
+    const per = (s.valueArea.period === "week" ? 604800 : 86400) / intervalSecondsOf(intervalFor("valuearea"));
+    n = Math.max(n, Math.min(2000, Math.ceil(2 * per + 10)));
+  }
   return Math.ceil(n);
 }
 
@@ -354,6 +372,10 @@ function utbotSettings(which: "BUY" | "SELL"): { keyValue: number; atrPeriod: nu
 }
 
 const VALID_INTERVALS = ["1m", "5m", "15m", "1h", "4h", "1d"];
+function intervalSecondsOf(iv: string): number {
+  const n = parseInt(iv, 10) || 1;
+  return n * (iv.endsWith("m") ? 60 : iv.endsWith("h") ? 3600 : iv.endsWith("d") ? 86400 : 604800);
+}
 const BASE_INTERVAL = config.candleInterval;
 
 /** The candle size a strategy trades on (its *_INTERVAL, else CANDLE_INTERVAL). */

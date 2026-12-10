@@ -12,6 +12,7 @@ import {
   evaluateForecastEntry,
   evaluateCipherEntry,
   cipherExitReason,
+  evaluateValueAreaEntry,
   forecastExitReason,
   evaluateSupertrendEntry,
   evaluateUtBotEntry,
@@ -249,8 +250,8 @@ async function runCycleInner(vulcan: VulcanClient) {
       await flattenPosition(vulcan, pos, "time limit reached -- the pattern didn't play out in time");
       continue;
     }
-    // Mean Reversion Channel and harmonic trades exit only at their take-profits, stop or time limit.
-    if (pos.strategy === "mrc" || pos.strategy === "harmonic") continue;
+    // Mean Reversion Channel, harmonic and value-area trades exit only at their take-profits, stop or time limit.
+    if (pos.strategy === "mrc" || pos.strategy === "harmonic" || pos.strategy === "valuearea") continue;
     // Each strategy's exits read its own candle size (SUPERTREND_INTERVAL etc.).
     const posInterval = intervalFor(pos.strategy);
     const candles = await vulcan.getRecentCandles(pos.market, undefined, posInterval);
@@ -350,10 +351,12 @@ async function runCycleInner(vulcan: VulcanClient) {
                     ? evaluateForecastEntry(market, candles, currentPrice)
                     : strat === "cipher"
                       ? evaluateCipherEntry(market, candles, currentPrice)
-                      : evaluateEntry(market, candles, currentPrice)
+                      : strat === "valuearea"
+                        ? evaluateValueAreaEntry(market, candles, currentPrice)
+                        : evaluateEntry(market, candles, currentPrice)
         );
         if (d.action !== "hold" && d.signalTime !== undefined && signalActed.get(`${strat}:${market}`) === d.signalTime) {
-          const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : strat === "harmonic" ? "harmonic pattern" : strat === "forecast" ? "forecast signal" : strat === "cipher" ? "Cipher B signal" : "Supertrend flip";
+          const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : strat === "harmonic" ? "harmonic pattern" : strat === "forecast" ? "forecast signal" : strat === "cipher" ? "Cipher B signal" : strat === "valuearea" ? "value-area re-entry (one trade each)" : "Supertrend flip";
           d = { market, action: "hold", reason: `Already traded this ${what}` };
         }
         // Momentum filter: skip entries with weak MACD momentum (the backtest's "skip" lines).
@@ -454,6 +457,8 @@ async function runCycleInner(vulcan: VulcanClient) {
             ? `safety stop $${+decision.stopLossPrice!.toPrecision(6)} (${decision.strategy === "utbot" ? `${config.strategy.utbotStopAtr} ATR past the UT Bot trailing stop` : decision.strategy === "forecast" ? `${config.strategy.forecast.stopPct}% from entry` : decision.strategy === "cipher" ? `${config.strategy.cipher.stopPct}% from entry` : `${config.strategy.supertrendStopAtr} ATR past the Supertrend line`}), no take-profit -- exits on the opposite signal`
             : decision.strategy === "mrc"
               ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.mrc.stopPct}% from entry), take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (inner line)`
+            : decision.strategy === "valuearea"
+              ? `stop $${+decision.stopLossPrice!.toPrecision(6)}, take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (opposite value-area line)`
               : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`
         }\n${decision.reason}`
       );

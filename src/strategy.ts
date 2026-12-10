@@ -6,6 +6,7 @@ import { computeUtBot } from "./indicators/utbot.js";
 import { computeMrc, type MrcPoint } from "./indicators/mrc.js";
 import { forecastTurns } from "./indicators/forecast.js";
 import { computeWaveTrend } from "./indicators/wavetrend.js";
+import { priorProfiles } from "./indicators/volumeProfile.js";
 import { runHpf, HPF_DEFAULTS, HPF_PATTERNS, type HpfMatch, type HpfSettings } from "./indicators/hpf.js";
 import { computeFibLevels, fibExtension } from "./indicators/fibonacci.js";
 import { computeStopLossPrice } from "./risk/riskManager.js";
@@ -555,4 +556,74 @@ export function cipherExitReason(pos: OpenPosition, candles: Candle[]): string |
   const long = pos.side === "bid";
   if ((long && sig.side === -1) || (!long && sig.side === 1)) return `Cipher B opposite signal: ${sig.text}`;
   return null;
+}
+
+/**
+ * Value-area range (owner's AAVP idea, 2026-12-09) -- the same rules as the
+ * backtest (src/vaTest.ts): levels from the previous finished day/week's
+ * volume profile; a candle that closes back inside the value area after
+ * closing below the low line arms a long at the low line (above the high
+ * line: a short at the high line); a close outside cancels it. Entry when
+ * price reaches the armed line, take-profit at the opposite line, stop
+ * VA_STOP_WIDTH x the value area's width past the line. signalTime is the
+ * re-entry candle, so each re-entry is traded once.
+ */
+export function evaluateValueAreaEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
+  const v = config.strategy.valueArea;
+  const closed = closedCandles(candles, config.candleInterval);
+  // Levels for "now" (the forming candle) and for each finished candle's moment.
+  const step = intervalSeconds(config.candleInterval);
+  const last = closed[closed.length - 1];
+  if (!last) return { market, action: "hold", reason: "Value area: no finished candles" };
+  const series = [...closed, { ...last, time: last.time + step }]; // a placeholder for the forming candle
+  const prof = priorProfiles(series, v.period);
+  const n = series.length;
+  let where: -1 | 0 | 1 | null = null;
+  let armed: 0 | 1 | -1 = 0;
+  let armedAt = 0;
+  for (let j = 1; j < n; j++) {
+    const lv = prof[j];
+    if (!lv) {
+      where = null;
+      armed = 0;
+      continue;
+    }
+    const cl = series[j - 1].close;
+    const now: -1 | 0 | 1 = cl <= lv.val ? -1 : cl >= lv.vah ? 1 : 0;
+    if (now !== 0) armed = 0;
+    else if (where === -1 || where === 1) {
+      armed = where === -1 ? 1 : -1;
+      armedAt = series[j - 1].time;
+    }
+    where = now;
+  }
+  const lv = prof[n - 1];
+  const label = v.period === "week" ? "last week's" : "yesterday's";
+  if (!lv) return { market, action: "hold", reason: `Value area: needs a full finished ${v.period} of ${config.candleInterval} candles` };
+  const lines = `${label} value area ${px(lv.val)} - ${px(lv.vah)} (POC ${px(lv.poc)})`;
+  if (!armed) {
+    const at = last.close <= lv.val ? "below" : last.close >= lv.vah ? "above" : "inside";
+    return { market, action: "hold", reason: `Value area: last close ${at} ${lines}; no re-entry waiting` };
+  }
+  const long = armed === 1;
+  const line = long ? lv.val : lv.vah;
+  if (long ? currentPrice > line : currentPrice < line) {
+    return { market, action: "hold", reason: `Value area: re-entered from ${long ? "below" : "above"}; waiting for price ${px(currentPrice)} to reach the ${long ? "low" : "high"} line ${px(line)} (${lines})` };
+  }
+  const width = lv.vah - lv.val;
+  const stop = line - (long ? 1 : -1) * v.stopWidth * width;
+  const target = long ? lv.vah : lv.val;
+  if (long ? currentPrice <= stop : currentPrice >= stop) {
+    return { market, action: "hold", reason: `Value area: price ${px(currentPrice)} is already past the stop ${px(stop)} -- skipped` };
+  }
+  return {
+    market,
+    action: long ? "enter_long" : "enter_short",
+    strategy: "valuearea",
+    signalTime: armedAt,
+    reason: `Value area (${config.candleInterval}, ${label} profile): a candle closed back inside through the ${long ? "low" : "high"} line, and price ${px(currentPrice)} came back to it at ${px(line)}. Take profit at the opposite line ${px(target)}; stop ${Math.round(v.stopWidth * 100)}% of the value area past the line at ${px(stop)}. POC ${px(lv.poc)}`,
+    stopLossPrice: stop,
+    partialTakeProfitPrice: target,
+    finalTakeProfitPrice: target,
+  };
 }
