@@ -2,10 +2,13 @@
 // AAVP (Auto Anchored Volume Profile) lines:
 //   - Levels come from the PREVIOUS finished day/week's volume profile, so
 //     they're fixed for the whole period (today's developing profile redraws).
-//   - Trades only while the last finished candle closed INSIDE the value area.
-//     Closed outside: no orders, nothing new until it closes back inside.
-//   - While inside: a limit buy waits at the Value Area Low and a limit sell
-//     at the Value Area High. One trade at a time per market.
+//   - Direction comes from the line price re-enters through: a candle that
+//     closes back inside after closing BELOW the Value Area Low arms a limit
+//     buy at the VAL (no short order); back inside from ABOVE the Value Area
+//     High arms a limit sell at the VAH (no long order).
+//   - The order waits while closes stay inside the value area, and is
+//     cancelled by any close outside. One trade per re-entry: after it
+//     closes, the next trade needs a fresh re-entry. One trade at a time.
 //   - Exit at a limit target (the POC, or the opposite value-area line) or a
 //     stop beyond the line, sized as a share of the value area's width.
 // Limit fills: when a candle trades through the line (maker fee). On the fill
@@ -59,6 +62,8 @@ export function simulateVa(
   const widths: number[] = [];
   let wide = 0;
   let pos: { side: 1 | -1; entry: number; stop: number; tp: number; at: number } | null = null;
+  let where: -1 | 0 | 1 | null = null; // last close vs the value area: below / inside / above
+  let armed: 0 | 1 | -1 = 0; // the one order waiting after a re-entry
   const exit = (px: number, i: number, why: BtTrade["exit"], fee: number) => {
     const p = pos!;
     trades.push({ market, side: p.side, entryTime: c[p.at].time, exitTime: c[i].time, ret: (p.side * (px - p.entry)) / p.entry - maker - fee, mult: 1, exit: why });
@@ -66,8 +71,22 @@ export function simulateVa(
   };
   for (let i = 1; i < c.length; i++) {
     const k = c[i];
+    // Where did the last finished candle close, against the levels in force now?
+    const lvNow = prof[i];
+    if (!lvNow) {
+      where = null;
+      armed = 0;
+    } else {
+      const cl = c[i - 1].close;
+      const now: -1 | 0 | 1 = cl <= lvNow.val ? -1 : cl >= lvNow.vah ? 1 : 0;
+      if (now !== 0) armed = 0; // a close outside cancels the order
+      else if (where === -1) armed = 1; // back in through the bottom line: long only
+      else if (where === 1) armed = -1; // back in through the top line: short only
+      where = now;
+    }
     const held = pos as typeof pos;
     if (held) {
+      armed = 0; // one trade at a time: a re-entry during a trade doesn't queue another
       const longSide = held.side === 1;
       const stopHit = longSide ? k.low <= held.stop : k.high >= held.stop;
       const gap = longSide ? k.open <= held.stop : k.open >= held.stop;
@@ -80,13 +99,11 @@ export function simulateVa(
     }
     const lv = prof[i];
     if (!lv || k.time < from) continue;
-    const last = c[i - 1].close;
-    if (!(last > lv.val && last < lv.vah)) continue; // outside the value area: no orders
+    if (!armed || !allow(i - 1, armed)) continue;
     const width = lv.vah - lv.val;
-    const longTouch = k.low <= lv.val && allow(i - 1, 1);
-    const shortTouch = k.high >= lv.vah && allow(i - 1, -1);
-    if (!longTouch && !shortTouch) continue;
-    const side: 1 | -1 = longTouch && shortTouch ? (Math.abs(k.open - lv.val) <= Math.abs(lv.vah - k.open) ? 1 : -1) : longTouch ? 1 : -1;
+    const side: 1 | -1 = armed;
+    if (side === 1 ? k.low > lv.val : k.high < lv.vah) continue; // not filled this candle
+    armed = 0; // one trade per re-entry
     const line = side === 1 ? lv.val : lv.vah;
     const entry = side === 1 ? Math.min(k.open, line) : Math.max(k.open, line);
     const stop = line - side * stopFrac * width;

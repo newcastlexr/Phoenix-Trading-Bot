@@ -29,7 +29,7 @@ const CIPHER_ARGS = ["5m,15m", "5"];
 const AVPT_RUN_ID = "2026-12-04-avpt";
 const AVPT_ARGS = ["15m,1h,4h"];
 // Value-area range test (owner's AAVP idea): same one-off rules. VA_TEST=false skips it.
-const VA_RUN_ID = "2026-12-09-value-area";
+const VA_RUN_ID = "2026-12-09-value-area-reentry";
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
@@ -268,7 +268,7 @@ export function runBacktestOnceInBackground(): void {
         if (r.out) {
           logger.info(`Value-area range test results:\n${r.out}`);
           await notifyDiscord(
-            "🧪 **Value-area range (your AAVP idea) -- backtest** -- limit buy at the value-area low and sell at the high, only while price is inside; weekly and daily profiles, 15m and 1h candles, two targets, two stop sizes, with and without your trend filter. Replayed on past candles only; no trades were placed."
+            "🧪 **Value-area range (your AAVP idea) -- backtest** -- after price closes back inside the value area, one limit order at the line it came back through (long at the low line, short at the high line); weekly and daily profiles, 15m and 1h candles, two targets, two stop sizes, with and without your trend filter. Replayed on past candles only; no trades were placed."
           );
           for (const chunk of discordChunks(r.out)) await notifyDiscord("```\n" + chunk + "\n```");
         }
