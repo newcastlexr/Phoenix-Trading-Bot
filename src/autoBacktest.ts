@@ -31,7 +31,7 @@ const AVPT_ARGS = ["15m,1h,4h"];
 // Value-area range test (owner's AAVP idea): same one-off rules. VA_TEST=false skips it.
 const VA_RUN_ID = "2026-12-09-value-area-reentry-edge";
 // Supertrend pullback test (owner's Fib idea): same one-off rules. STFIB_TEST=false skips it.
-const STFIB_RUN_ID = "2026-12-10-supertrend-fib-ma-swings";
+const STFIB_RUN_ID = "2026-12-10-supertrend-fib-sma9-36";
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,

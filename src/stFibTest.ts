@@ -17,7 +17,7 @@
 //                lowest low of its last red stretch; high = highest high of the
 //                green stretch after it (still growing while it's green).
 //   MOVING AVG:  the same with price closing above/below a moving average
-//                (20 EMA, 50 SMA): low = lowest low of the last stretch below
+//                (SMA 9 and SMA 36, the owner's MA ribbon): low = lowest low of the last stretch below
 //                it; high = highest high since price crossed above.
 // Compared with entering right at the flip (today's way). Take-profits: the
 // swing high (0), -0.382, -0.618, half at -0.382 + rest at -0.618, or riding
@@ -39,8 +39,8 @@ const MARGIN = 10;
 const WAIT = 24;
 const PIVOT = 5;
 
-export type Mode = "market" | "since" | "fixed" | "pivot" | "vstop" | "ema20" | "sma50";
-const SEGMENT_MODES: Mode[] = ["vstop", "ema20", "sma50"];
+export type Mode = "market" | "since" | "fixed" | "pivot" | "vstop" | "sma9" | "sma36";
+const SEGMENT_MODES: Mode[] = ["vstop", "sma9", "sma36"];
 export function aboveMa(c: Candle[], len: number, ema: boolean): boolean[] {
   const out: boolean[] = [];
   let ma = NaN;
@@ -60,9 +60,9 @@ const SWING_LEN = Number(process.env.SWING_VSTOP_LENGTH) || 2;
 const SWING_X = Number(process.env.SWING_VSTOP_FACTOR) || 2;
 export const swingVStop = (c: Candle[]) => computeVStop(c, SWING_LEN, SWING_X, (k) => (k.high + k.low) / 2).map((p) => p.trendUp);
 export type Exit = "swing" | "x382" | "x618" | "split" | "ride";
-const MODES: Mode[] = ["market", "since", "fixed", "pivot", "vstop", "ema20", "sma50"];
+const MODES: Mode[] = ["market", "since", "fixed", "pivot", "vstop", "sma9", "sma36"];
 const EXITS: Exit[] = ["swing", "x382", "x618", "split", "ride"];
-const MODE_NAME: Record<Mode, string> = { market: "ENTER AT FLIP (today)", since: "LIMIT 0.5, swing since flip", fixed: "LIMIT 0.5, high fixed at flip", pivot: "LIMIT 0.5, pivot swings", vstop: `LIMIT 0.5, fast VStop swings (${SWING_LEN}, x${SWING_X})`, ema20: "LIMIT 0.5, swings around the 20 EMA", sma50: "LIMIT 0.5, swings around the 50 SMA" };
+const MODE_NAME: Record<Mode, string> = { market: "ENTER AT FLIP (today)", since: "LIMIT 0.5, swing since flip", fixed: "LIMIT 0.5, high fixed at flip", pivot: "LIMIT 0.5, pivot swings", vstop: `LIMIT 0.5, fast VStop swings (${SWING_LEN}, x${SWING_X})`, sma9: "LIMIT 0.5, swings around the SMA 9", sma36: "LIMIT 0.5, swings around the SMA 36" };
 const EXIT_NAME: Record<Exit, string> = { swing: "TP swing high", x382: "TP -0.382", x618: "TP -0.618", split: "half -0.382 + rest -0.618", ride: "ride the VStop" };
 
 const money = (x: number) => `${x < 0 ? "-" : "+"}$${Math.abs(x).toFixed(2)}`;
@@ -268,7 +268,7 @@ async function main() {
     `SUPERTREND PULLBACK (your Fib idea): Supertrend ATR ${s.supertrendAtrLength} x${s.supertrendMultiplier}. After a candle closes through the line, a limit order waits at the 0.5 Fib of the swing; stop at 0.886; cancelled after ${WAIT} candles or an opposite flip. Only with the Volatility Stop trend. $${MARGIN} per trade at ${config.risk.maxLeverage}x, fees included (maker on limit fills).`
   );
   out.push(
-    "Swing: SINCE FLIP = low since the last opposite flip, high moving up until filled; FIXED = high at the flip candle; PIVOTS = 5-bar pivots; FAST VSTOP / 20 EMA / 50 SMA = each flip of the fast Volatility Stop, or each close across the average, ends a swing. ENTER AT FLIP = today's way, same stop/targets. 'unfilled' = orders cancelled before price came back. 'wide' = skipped, stop past liquidation."
+    "Swing: SINCE FLIP = low since the last opposite flip, high moving up until filled; FIXED = high at the flip candle; PIVOTS = 5-bar pivots; FAST VSTOP / SMA 9 / SMA 36 = each flip of the fast Volatility Stop, or each close across the average, ends a swing. ENTER AT FLIP = today's way, same stop/targets. 'unfilled' = orders cancelled before price came back. 'wide' = skipped, stop past liquidation."
   );
   for (const iv of INTERVALS) {
     const base = vstopBaseInterval(iv);
@@ -279,7 +279,7 @@ async function main() {
       const b = base === iv ? c : await load(vulcan, m, base);
       const t = b ? withInterval(iv, () => vstopTrendSeriesFromBase(c, b, iv)) : c.map(() => null);
       const st = computeSupertrend(c, s.supertrendAtrLength, s.supertrendMultiplier);
-      data.push({ market: m, c, up: st.map((p) => p.up), t, sw: { vstop: swingVStop(c), ema20: aboveMa(c, 20, true), sma50: aboveMa(c, 50, false) } });
+      data.push({ market: m, c, up: st.map((p) => p.up), t, sw: { vstop: swingVStop(c), sma9: aboveMa(c, 9, false), sma36: aboveMa(c, 36, false) } });
     }
     out.push("");
     if (!data.length) {
