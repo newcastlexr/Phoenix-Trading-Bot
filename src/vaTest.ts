@@ -32,9 +32,15 @@ const SETUPS: Array<{ iv: string; period: "day" | "week" }> = [
   { iv: "1h", period: "day" },
   { iv: "15m", period: "day" },
 ];
-const STOPS = [0.25, 0.5];
-const TARGETS = ["poc", "edge"] as const;
-type Target = (typeof TARGETS)[number];
+type Target = "poc" | "edge";
+// Stop beyond the line: a % of price ("pct"), or a share of the value area's width ("width").
+export type StopRule = { kind: "pct" | "width"; v: number };
+const VARIANTS: Array<{ target: Target; stop: StopRule; label: string }> = [
+  { target: "poc", stop: { kind: "pct", v: 1 }, label: "target POC, stop 1% past the line (your setup)" },
+  { target: "poc", stop: { kind: "width", v: 0.25 }, label: "target POC, stop 25% of the value area past the line" },
+  { target: "poc", stop: { kind: "width", v: 0.5 }, label: "target POC, stop 50% of the value area past the line" },
+  { target: "edge", stop: { kind: "pct", v: 1 }, label: "target opposite line, stop 1% past the line" },
+];
 
 const money = (x: number) => `${x < 0 ? "-" : "+"}$${Math.abs(x).toFixed(2)}`;
 const day = (t: number) =>
@@ -52,7 +58,7 @@ export function simulateVa(
   c: Candle[],
   prof: Array<Profile | null>,
   target: Target,
-  stopFrac: number,
+  stopRule: StopRule,
   allow: (i: number, side: 1 | -1) => boolean,
   from: number
 ): VaStats {
@@ -106,7 +112,7 @@ export function simulateVa(
     armed = 0; // one trade per re-entry
     const line = side === 1 ? lv.val : lv.vah;
     const entry = side === 1 ? Math.min(k.open, line) : Math.max(k.open, line);
-    const stop = line - side * stopFrac * width;
+    const stop = line - side * (stopRule.kind === "pct" ? (line * stopRule.v) / 100 : stopRule.v * width);
     const tp = target === "poc" ? lv.poc : side === 1 ? lv.vah : lv.val;
     if (side * (tp - entry) <= 0 || side * (entry - stop) <= 0) continue;
     if (stopPastLiquidation(entry, stop)) {
@@ -140,7 +146,7 @@ async function main() {
   out.push(
     `VALUE AREA RANGE (your AAVP idea): levels from the PREVIOUS finished day/week's volume profile (70% value area). Only while the last candle closed inside the value area: limit buy at the low line, limit sell at the high line. $${MARGIN} per trade at ${config.risk.maxLeverage}x, fees included (maker on limit fills).`
   );
-  out.push("Target POC = exit at the red line; target EDGE = exit at the opposite white line. Stop = beyond the line by 25% or 50% of the value area's width. 'Wide' = skipped, stop past liquidation.");
+  out.push("Exit at the red POC line (or the opposite white line, for comparison). Stops: 1% past the line, or 25%/50% of the value area's width past it. 'Wide' = skipped, stop past liquidation.");
   for (const { iv, period } of SETUPS) {
     const base = vstopBaseInterval(iv);
     const data: Array<{ market: string; c: Candle[]; prof: Array<Profile | null>; t: Array<boolean | null> }> = [];
@@ -174,10 +180,10 @@ async function main() {
       `${iv} candles, ${period.toUpperCase()}LY profile, ${day(first)} to ${day(last)} (~${periods} ${period}s), ${usable.length} markets. Trend filter = ${withInterval(iv, () => vstopLabel(iv))}.`
     );
     const rows: Array<{ name: string; net: number; both: boolean }> = [];
-    for (const target of TARGETS) {
-      for (const sf of STOPS) {
+    for (const { target, stop: sr, label } of VARIANTS) {
+      {
         for (const filt of [false, true]) {
-          const r = usable.map((d) => simulateVa(d.market, d.c, d.prof, target, sf, (i, side) => !filt || d.t[i] === (side === 1), first));
+          const r = usable.map((d) => simulateVa(d.market, d.c, d.prof, target, sr, (i, side) => !filt || d.t[i] === (side === 1), first));
           const trades = r.flatMap((x) => x.trades);
           const wide = r.reduce((a, x) => a + x.wide, 0);
           const widths = r.flatMap((x) => x.widths);
@@ -189,7 +195,7 @@ async function main() {
           const done = trades.filter((t) => t.exit !== "still open");
           const holdH = done.length ? done.reduce((a, t) => a + t.exitTime - t.entryTime, 0) / done.length / 3600 : 0;
           const avgW = widths.length ? widths.reduce((a, x) => a + x, 0) / widths.length : 0;
-          const name = `target ${target.toUpperCase()}, stop ${sf * 100}%${filt ? ", trend filter" : ""}`;
+          const name = `${label}${filt ? " + trend filter" : ""}`;
           rows.push({ name, net: s.normalUsd, both: h1 > 0 && h2 > 0 });
           out.push(`  ${name}:`);
           out.push(
