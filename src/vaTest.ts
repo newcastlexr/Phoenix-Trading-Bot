@@ -152,7 +152,7 @@ async function main() {
   const markets = MARKETS.length ? MARKETS : config.markets;
   const out: string[] = [];
   out.push(
-    `VALUE AREA RANGE (your AAVP idea): levels from the PREVIOUS finished day/week's volume profile (70% value area). Only while the last candle closed inside the value area: limit buy at the low line, limit sell at the high line. $${MARGIN} per trade at ${config.risk.maxLeverage}x, fees included (maker on limit fills).`
+    `VALUE AREA RANGE (your AAVP idea): levels from the PREVIOUS finished day/week's volume profile (70% value area). After a candle closes back inside the value area: came back through the low line -> one limit BUY at the low line; through the high line -> one limit SELL at the high line. A close outside cancels it; one trade per re-entry. $${MARGIN} per trade at ${config.risk.maxLeverage}x, fees included (maker on limit fills).`
   );
   out.push("Main exit: the OPPOSITE white line. Compared with half at the red POC line + rest at the opposite line, and all at the POC. Stops: 1% past the line, or 25%/50% of the value area's width past it. 'Wide' = skipped, stop past liquidation.");
   for (const { iv, period } of SETUPS) {
