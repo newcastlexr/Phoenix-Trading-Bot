@@ -30,6 +30,8 @@ const AVPT_RUN_ID = "2026-12-04-avpt";
 const AVPT_ARGS = ["15m,1h,4h"];
 // Value-area range test (owner's AAVP idea): same one-off rules. VA_TEST=false skips it.
 const VA_RUN_ID = "2026-12-09-value-area-reentry-edge";
+// Supertrend pullback test (owner's Fib idea): same one-off rules. STFIB_TEST=false skips it.
+const STFIB_RUN_ID = "2026-12-10-supertrend-fib";
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
@@ -138,7 +140,9 @@ export function runBacktestOnceInBackground(): void {
   const avpt = process.env.AVPT_TEST !== "false" && !existsSync(avptMarker);
   const vaMarker = join(markerDir, `va-posted-${VA_RUN_ID}`);
   const va = process.env.VA_TEST !== "false" && !existsSync(vaMarker);
-  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher && !avpt && !va) return;
+  const stfibMarker = join(markerDir, `stfib-posted-${STFIB_RUN_ID}`);
+  const stfib = process.env.STFIB_TEST !== "false" && !existsSync(stfibMarker);
+  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher && !avpt && !va && !stfib) return;
   running = true;
 
   const script = join(dirname(fileURLToPath(import.meta.url)), "backtest.js");
@@ -275,6 +279,20 @@ export function runBacktestOnceInBackground(): void {
         if (r.err) await notifyDiscord(`⚠️ **Value-area range test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
         mkdirSync(markerDir, { recursive: true });
         writeFileSync(vaMarker, new Date().toISOString());
+      }
+      if (stfib) {
+        logger.info("Running the Supertrend pullback test in the background; results go to Discord");
+        const r = await runChild(join(dirname(fileURLToPath(import.meta.url)), "stFibTest.js"), [], process.env);
+        if (r.out) {
+          logger.info(`Supertrend pullback test results:\n${r.out}`);
+          await notifyDiscord(
+            "🧪 **Supertrend pullback (your Fib idea) -- backtest** -- after the flip, a limit order at the 0.5 Fib of the swing (stop 0.886, cancelled after 24 candles), three ways to measure the swing, five take-profits, vs entering right at the flip. Replayed on past candles only; no trades were placed."
+          );
+          for (const chunk of discordChunks(r.out)) await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        if (r.err) await notifyDiscord(`⚠️ **Supertrend pullback test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(stfibMarker, new Date().toISOString());
       }
     } catch (e) {
       logger.warn("Couldn't post backtest results", {
