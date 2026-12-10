@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, renameSync, copyFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
@@ -43,32 +43,53 @@ const STATE_FILE =
   process.env.POSITIONS_STATE_FILE ||
   join(existsSync(VULCAN_DIR) ? VULCAN_DIR : PROJECT_DIR, `trading-bot-positions-${config.mode}.json`);
 
+function readState(file: string): OpenPosition[] {
+  const positions = JSON.parse(readFileSync(file, "utf-8")) as OpenPosition[];
+  if (!Array.isArray(positions)) throw new Error("not a list of positions");
+  return positions;
+}
+
 export function loadPositions(): OpenPosition[] {
-  if (!existsSync(STATE_FILE)) return [];
-  try {
-    const raw = readFileSync(STATE_FILE, "utf-8");
-    const positions = JSON.parse(raw) as OpenPosition[];
-    if (positions.length > 0) {
-      logger.info("Loaded persisted position state from a previous run", {
-        count: positions.length,
-        markets: positions.map((p) => p.market),
-      });
+  // The main file, else the backup kept beside it (a deploy that stopped the
+  // bot mid-write once left the main file unreadable and every position
+  // untracked -- 2026-12-10).
+  for (const file of [STATE_FILE, `${STATE_FILE}.bak`]) {
+    if (!existsSync(file)) continue;
+    try {
+      const positions = readState(file);
+      if (positions.length > 0) {
+        logger.info("Loaded persisted position state from a previous run", {
+          count: positions.length,
+          markets: positions.map((p) => p.market),
+          ...(file !== STATE_FILE ? { from: "backup" } : {}),
+        });
+      }
+      return positions;
+    } catch (err) {
+      logger.error("Couldn't read the saved position state", { file, error: err instanceof Error ? err.message : String(err) });
+      void notifyDiscord(`⚠️ **Saved position list couldn't be read** (${file.endsWith(".bak") ? "backup" : "main file"}) -- ${file.endsWith(".bak") ? "open positions will be recovered from the trade journal where possible." : "trying the backup."}`);
     }
-    return positions;
-  } catch (err) {
-    logger.error(
-      "Failed to load persisted position state -- starting with no tracked positions (this process may now be blind to real open positions until the next manual check)",
-      { error: err instanceof Error ? err.message : String(err) }
-    );
-    return [];
   }
+  return [];
 }
 
 let lastSaveAlertAt = 0;
 
 export function savePositions(positions: OpenPosition[]): void {
   try {
-    writeFileSync(STATE_FILE, JSON.stringify(positions, null, 2));
+    // Write a temp file and swap it in, so a restart mid-write can never leave
+    // a half-written file; the previous good copy is kept as the backup.
+    const tmp = `${STATE_FILE}.tmp`;
+    writeFileSync(tmp, JSON.stringify(positions, null, 2));
+    if (existsSync(STATE_FILE)) {
+      try {
+        readState(STATE_FILE);
+        copyFileSync(STATE_FILE, `${STATE_FILE}.bak`);
+      } catch {
+        /* the current file is damaged -- keep the older backup */
+      }
+    }
+    renameSync(tmp, STATE_FILE);
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     logger.error("Failed to persist position state -- a restart before this succeeds would lose track of open positions", { error });

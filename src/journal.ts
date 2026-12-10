@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OpenPosition } from "./types.js";
@@ -120,7 +120,8 @@ function save() {
   j.leverage = config.risk.maxLeverage;
   j.strategies = [...config.strategy.strategies];
   try {
-    writeFileSync(FILE, JSON.stringify(j));
+    writeFileSync(`${FILE}.tmp`, JSON.stringify(j));
+    renameSync(`${FILE}.tmp`, FILE); // swapped in whole: a restart mid-write can't damage it
   } catch (err) {
     logger.warn("Couldn't save the trade journal", { error: String(err) });
   }
@@ -164,6 +165,22 @@ function finish(t: JTrade, closedAt: number) {
   t.est = t.legs.some((l) => l.est) || undefined;
 }
 
+/**
+ * The latest trade the journal still has open for this market and side --
+ * to take back a position the bot lost track of. Returns the record and the
+ * exact open time (ms) its id carries, so the journal keeps one record.
+ */
+export function journalOpenTrade(market: string, side: "bid" | "ask"): { t: JTrade; openedAtMs: number } | null {
+  const want = side === "bid" ? "long" : "short";
+  for (let k = j.trades.length - 1; k >= 0; k--) {
+    const t = j.trades[k];
+    if (t.market !== market || t.side !== want || t.closedAt !== undefined) continue;
+    const ms = Number(t.id.slice(market.length + 1));
+    return { t, openedAtMs: Number.isFinite(ms) && ms > 0 ? ms : t.openedAt * 1000 };
+  }
+  return null;
+}
+
 /** A position the bot just opened. */
 export function journalOpen(p: OpenPosition) {
   const t = findOpen(p);
@@ -191,6 +208,7 @@ export function journalClose(p: OpenPosition, price: number, kind: string, reaso
 
 /** Phoenix closed it by itself (stop or take-profit order): estimate where. */
 export function journalClosedOnPhoenix(p: OpenPosition) {
+  if (j.trades.find((x) => x.id === idOf(p))?.closedAt !== undefined) return; // already recorded (e.g. a position restored from the backup)
   const last = lastPrice.get(p.market) ?? p.entryPrice;
   const levels: Array<{ price: number; kind: string }> = [{ price: p.stopLossPrice, kind: "stop" }];
   if (p.finalTakeProfitPrice !== undefined) levels.push({ price: p.finalTakeProfitPrice, kind: "take-profit" });

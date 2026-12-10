@@ -1,4 +1,4 @@
-import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle } from "./journal.js";
+import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle, journalOpenTrade } from "./journal.js";
 import { config, intervalFor, withInterval } from "./config.js";
 import { logger, logDecision } from "./logger.js";
 import { VulcanClient, type LivePosition } from "./execution/vulcanClient.js";
@@ -40,6 +40,8 @@ const circuitBreaker = new CircuitBreaker();
 // Markets already announced as having an untracked open position, so the
 // Discord warning fires once per position rather than every cycle.
 const untrackedWarned = new Set<string>();
+// Untracked positions already checked against the journal (once per position).
+const adoptChecked = new Set<string>();
 // Consecutive failures placing take-profit orders on Phoenix, per market.
 const tpFailures = new Map<string, number>();
 // Trend strategies: candle time of the last signal acted on, per "strategy:market".
@@ -627,6 +629,53 @@ async function reconcilePositions(vulcan: VulcanClient) {
       pos.size = reportedSize;
     }
   }
+
+  // Take back positions the bot opened but lost track of (its saved list was
+  // unreadable after a restart, 2026-12-10): a Phoenix position this process
+  // doesn't track, matching a trade the journal still has open -- same market,
+  // side, and a size that fits -- is managed again with that trade's strategy,
+  // entry, stop and take-profit.
+  for (const k of [...adoptChecked]) if (!live.some((p) => `${p.market}:${p.side}` === k)) adoptChecked.delete(k);
+  let adopted = false;
+  for (const lp of live) {
+    const key = `${lp.market}:${lp.side}`;
+    if (openPositions.some((p) => p.market === lp.market) || adoptChecked.has(key)) continue;
+    adoptChecked.add(key);
+    const rec = journalOpenTrade(lp.market, lp.side);
+    if (!rec) continue;
+    const t = rec.t;
+    const original = t.entry > 0 ? t.sizeUsd / t.entry : NaN;
+    const size = Number.isFinite(lp.sizeTokens) && lp.sizeTokens > 0 ? lp.sizeTokens : t.entry > 0 ? lp.sizeUsd / t.entry : NaN;
+    // The size must fit the journal's trade (allowing for a partial take-profit), or it's some other position.
+    if (!(t.entry > 0) || !(t.stop! > 0) || !(size > 0) || !(original > 0) || size > original * 1.05 || size < original * 0.2) {
+      logger.warn("Untracked position doesn't match the journal's open trade -- left alone", { market: lp.market, size, journalSize: original });
+      continue;
+    }
+    const pos: OpenPosition = {
+      market: lp.market,
+      side: lp.side,
+      size,
+      originalSize: original,
+      entryPrice: t.entry,
+      collateralUsd: lp.collateralUsd ?? t.marginUsd,
+      stopLossPrice: t.stop!,
+      partialTakeProfitPrice: t.tp,
+      finalTakeProfitPrice: t.tp,
+      partialTaken: t.legs.length > 0,
+      // Its take-profit and stop orders were placed on Phoenix when it opened; don't place them again.
+      nativeTakeProfit: t.tp !== undefined ? true : undefined,
+      strategy: t.strategy as OpenPosition["strategy"],
+      openedAt: rec.openedAtMs,
+    };
+    openPositions.push(pos);
+    untrackedWarned.delete(lp.market);
+    adopted = true;
+    logger.info("Took back a position the bot had lost track of", { market: pos.market, side: pos.side, strategy: pos.strategy, entry: pos.entryPrice });
+    void notifyDiscord(
+      `🔁 **${pos.market} ${pos.side === "bid" ? "long" : "short"} is managed by the bot again** -- recovered from the trade journal (${pos.strategy} trade opened at $${+pos.entryPrice.toPrecision(6)}, stop $${+pos.stopLossPrice.toPrecision(6)}${pos.finalTakeProfitPrice !== undefined ? `, take-profit $${+pos.finalTakeProfitPrice.toPrecision(6)}` : ""}).`
+    );
+  }
+  if (adopted) savePositions(openPositions);
   return live;
 }
 
