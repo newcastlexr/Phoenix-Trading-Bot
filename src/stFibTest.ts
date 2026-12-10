@@ -12,6 +12,10 @@
 //   FIXED:       same low; high fixed at the flip candle -- the limit never moves.
 //   PIVOTS:      the latest confirmed 5-bar pivot low, then the latest
 //                confirmed pivot high after it (a pivot shows 5 candles late).
+//   FAST VSTOP:  a fast Volatility Stop (owner's settings: Length 2, x2,
+//                source (H+L)/2) as a zigzag -- each flip ends a swing. Low =
+//                lowest low of its last red stretch; high = highest high of the
+//                green stretch after it (still growing while it's green).
 // Compared with entering right at the flip (today's way). Take-profits: the
 // swing high (0), -0.382, -0.618, half at -0.382 + rest at -0.618, or riding
 // the Volatility Stop (exit when it flips). Market data only; never trades.
@@ -19,6 +23,7 @@
 // Run:  node dist/stFibTest.js [intervals=1h,15m] [MARKETS...]
 import { VulcanClient } from "./execution/vulcanClient.js";
 import { closedCandles, computeSupertrend } from "./indicators/supertrend.js";
+import { computeVStop } from "./indicators/vstop.js";
 import { config, withInterval } from "./config.js";
 import { summarize, stopPastLiquidation, type BtTrade } from "./backtestEngine.js";
 import { vstopBaseInterval, vstopLabel, vstopTrendSeriesFromBase } from "./vstopFilter.js";
@@ -31,11 +36,14 @@ const MARGIN = 10;
 const WAIT = 24;
 const PIVOT = 5;
 
-export type Mode = "market" | "since" | "fixed" | "pivot";
+export type Mode = "market" | "since" | "fixed" | "pivot" | "vstop";
+const SWING_LEN = Number(process.env.SWING_VSTOP_LENGTH) || 2;
+const SWING_X = Number(process.env.SWING_VSTOP_FACTOR) || 2;
+export const swingVStop = (c: Candle[]) => computeVStop(c, SWING_LEN, SWING_X, (k) => (k.high + k.low) / 2).map((p) => p.trendUp);
 export type Exit = "swing" | "x382" | "x618" | "split" | "ride";
-const MODES: Mode[] = ["market", "since", "fixed", "pivot"];
+const MODES: Mode[] = ["market", "since", "fixed", "pivot", "vstop"];
 const EXITS: Exit[] = ["swing", "x382", "x618", "split", "ride"];
-const MODE_NAME: Record<Mode, string> = { market: "ENTER AT FLIP (today)", since: "LIMIT 0.5, swing since flip", fixed: "LIMIT 0.5, high fixed at flip", pivot: "LIMIT 0.5, pivot swings" };
+const MODE_NAME: Record<Mode, string> = { market: "ENTER AT FLIP (today)", since: "LIMIT 0.5, swing since flip", fixed: "LIMIT 0.5, high fixed at flip", pivot: "LIMIT 0.5, pivot swings", vstop: `LIMIT 0.5, fast VStop swings (${SWING_LEN}, x${SWING_X})` };
 const EXIT_NAME: Record<Exit, string> = { swing: "TP swing high", x382: "TP -0.382", x618: "TP -0.618", split: "half -0.382 + rest -0.618", ride: "ride the VStop" };
 
 const money = (x: number) => `${x < 0 ? "-" : "+"}$${Math.abs(x).toFixed(2)}`;
@@ -63,7 +71,10 @@ export interface FibStats {
 /**
  * trend[i]: the Volatility Stop's direction known at candle i's close (null = not ready).
  */
-export function simulateStFib(market: string, c: Candle[], up: boolean[], trend: Array<boolean | null>, mode: Mode, exit: Exit, from: number): FibStats {
+export function simulateStFib(market: string, c: Candle[], up: boolean[], trend: Array<boolean | null>, mode: Mode, exit: Exit, from: number, swing: boolean[] = []): FibStats {
+  // Fast-VStop stretches: segStart[i] = first candle of the stretch candle i is in.
+  const segStart: number[] = [];
+  for (let i = 0; i < swing.length; i++) segStart.push(i > 0 && swing[i] === swing[i - 1] ? segStart[i - 1] : i);
   const maker = pct("BACKTEST_MAKER_FEE_PCT", 0.005);
   const taker = pct("BACKTEST_TAKER_FEE_PCT", 0.035);
   const trades: BtTrade[] = [];
@@ -162,7 +173,21 @@ export function simulateStFib(market: string, c: Candle[], up: boolean[], trend:
       // Levels known at candle j-1's close.
       let L = L0;
       let H: number | null = null;
-      if (mode === "fixed") {
+      if (mode === "vstop") {
+        const idx = j - 1;
+        if (idx >= swing.length) continue;
+        const inTrade = swing[idx] === (side === 1); // the stretch moving in the trade's direction
+        const endA = inTrade ? idx : segStart[idx] - 1; // the "high" stretch (for a long) ends here
+        if (endA < 0) continue;
+        const startA = segStart[endA];
+        const endB = startA - 1; // the "low" stretch before it
+        if (endB < 0) continue;
+        const startB = segStart[endB];
+        H = ext(startA);
+        for (let i = startA; i <= endA; i++) if (better(ext(i), H)) H = ext(i);
+        L = opp(startB);
+        for (let i = startB; i <= endB; i++) if (better(L, opp(i))) L = opp(i);
+      } else if (mode === "fixed") {
         H = ext(li);
         for (let i = li; i <= f; i++) if (better(ext(i), H)) H = ext(i);
       } else if (mode === "since") {
@@ -224,18 +249,18 @@ async function main() {
     `SUPERTREND PULLBACK (your Fib idea): Supertrend ATR ${s.supertrendAtrLength} x${s.supertrendMultiplier}. After a candle closes through the line, a limit order waits at the 0.5 Fib of the swing; stop at 0.886; cancelled after ${WAIT} candles or an opposite flip. Only with the Volatility Stop trend. $${MARGIN} per trade at ${config.risk.maxLeverage}x, fees included (maker on limit fills).`
   );
   out.push(
-    "Swing: SINCE FLIP = low since the last opposite flip, high moving up until filled; FIXED = high at the flip candle; PIVOTS = 5-bar pivots. ENTER AT FLIP = today's way, same stop/targets. 'unfilled' = orders cancelled before price came back. 'wide' = skipped, stop past liquidation."
+    "Swing: SINCE FLIP = low since the last opposite flip, high moving up until filled; FIXED = high at the flip candle; PIVOTS = 5-bar pivots; FAST VSTOP = each flip of a fast Volatility Stop ends a swing. ENTER AT FLIP = today's way, same stop/targets. 'unfilled' = orders cancelled before price came back. 'wide' = skipped, stop past liquidation."
   );
   for (const iv of INTERVALS) {
     const base = vstopBaseInterval(iv);
-    const data: Array<{ market: string; c: Candle[]; up: boolean[]; t: Array<boolean | null> }> = [];
+    const data: Array<{ market: string; c: Candle[]; up: boolean[]; t: Array<boolean | null>; sw: boolean[] }> = [];
     for (const m of MARKETS) {
       const c = await load(vulcan, m, iv);
       if (!c || c.length < 300) continue;
       const b = base === iv ? c : await load(vulcan, m, base);
       const t = b ? withInterval(iv, () => vstopTrendSeriesFromBase(c, b, iv)) : c.map(() => null);
       const st = computeSupertrend(c, s.supertrendAtrLength, s.supertrendMultiplier);
-      data.push({ market: m, c, up: st.map((p) => p.up), t });
+      data.push({ market: m, c, up: st.map((p) => p.up), t, sw: swingVStop(c) });
     }
     out.push("");
     if (!data.length) {
@@ -255,7 +280,7 @@ async function main() {
     for (const mode of MODES) {
       out.push(`  ${MODE_NAME[mode]}:`);
       for (const ex of EXITS) {
-        const r = usable.map((d) => simulateStFib(d.market, d.c, d.up, d.t, mode, ex, first));
+        const r = usable.map((d) => simulateStFib(d.market, d.c, d.up, d.t, mode, ex, first, d.sw));
         const trades = r.flatMap((x) => x.trades);
         const unfilled = r.reduce((a, x) => a + x.unfilled, 0);
         const wide = r.reduce((a, x) => a + x.wide, 0);

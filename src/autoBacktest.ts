@@ -31,7 +31,7 @@ const AVPT_ARGS = ["15m,1h,4h"];
 // Value-area range test (owner's AAVP idea): same one-off rules. VA_TEST=false skips it.
 const VA_RUN_ID = "2026-12-09-value-area-reentry-edge";
 // Supertrend pullback test (owner's Fib idea): same one-off rules. STFIB_TEST=false skips it.
-const STFIB_RUN_ID = "2026-12-10-supertrend-fib";
+const STFIB_RUN_ID = "2026-12-10-supertrend-fib-vstop-swings";
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
@@ -286,7 +286,7 @@ export function runBacktestOnceInBackground(): void {
         if (r.out) {
           logger.info(`Supertrend pullback test results:\n${r.out}`);
           await notifyDiscord(
-            "🧪 **Supertrend pullback (your Fib idea) -- backtest** -- after the flip, a limit order at the 0.5 Fib of the swing (stop 0.886, cancelled after 24 candles), three ways to measure the swing, five take-profits, vs entering right at the flip. Replayed on past candles only; no trades were placed."
+            "🧪 **Supertrend pullback (your Fib idea) -- backtest** -- after the flip, a limit order at the 0.5 Fib of the swing (stop 0.886, cancelled after 24 candles), four ways to measure the swing (incl. a fast VStop), five take-profits, vs entering right at the flip. Replayed on past candles only; no trades were placed."
           );
           for (const chunk of discordChunks(r.out)) await notifyDiscord("```\n" + chunk + "\n```");
         }
