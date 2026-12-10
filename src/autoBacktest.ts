@@ -28,6 +28,8 @@ const CIPHER_ARGS = ["5m,15m", "5"];
 // (owner asked for it after turning the regular backtests off). AVPT_TEST=false skips it.
 const AVPT_RUN_ID = "2026-12-04-avpt";
 const AVPT_ARGS = ["15m,1h,4h"];
+// Value-area range test (owner's AAVP idea): same one-off rules. VA_TEST=false skips it.
+const VA_RUN_ID = "2026-12-09-value-area";
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
@@ -134,7 +136,9 @@ export function runBacktestOnceInBackground(): void {
   const cipher = process.env.BACKTEST_ON_START !== "false" && !existsSync(cipherMarker);
   const avptMarker = join(markerDir, `avpt-posted-${AVPT_RUN_ID}`);
   const avpt = process.env.AVPT_TEST !== "false" && !existsSync(avptMarker);
-  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher && !avpt) return;
+  const vaMarker = join(markerDir, `va-posted-${VA_RUN_ID}`);
+  const va = process.env.VA_TEST !== "false" && !existsSync(vaMarker);
+  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher && !avpt && !va) return;
   running = true;
 
   const script = join(dirname(fileURLToPath(import.meta.url)), "backtest.js");
@@ -257,6 +261,20 @@ export function runBacktestOnceInBackground(): void {
         if (r.err) await notifyDiscord(`⚠️ **Anchored VWAP Pullback test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
         mkdirSync(markerDir, { recursive: true });
         writeFileSync(avptMarker, new Date().toISOString());
+      }
+      if (va) {
+        logger.info("Running the value-area range test in the background; results go to Discord");
+        const r = await runChild(join(dirname(fileURLToPath(import.meta.url)), "vaTest.js"), [], process.env);
+        if (r.out) {
+          logger.info(`Value-area range test results:\n${r.out}`);
+          await notifyDiscord(
+            "🧪 **Value-area range (your AAVP idea) -- backtest** -- limit buy at the value-area low and sell at the high, only while price is inside; weekly and daily profiles, 15m and 1h candles, two targets, two stop sizes, with and without your trend filter. Replayed on past candles only; no trades were placed."
+          );
+          for (const chunk of discordChunks(r.out)) await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        if (r.err) await notifyDiscord(`⚠️ **Value-area range test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(vaMarker, new Date().toISOString());
       }
     } catch (e) {
       logger.warn("Couldn't post backtest results", {
