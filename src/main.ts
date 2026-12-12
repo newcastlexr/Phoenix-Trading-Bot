@@ -19,7 +19,6 @@ import {
   evaluateUtBotEntry,
   reevaluatePosition,
   supertrendExitReason,
-  targetsNotBeyondEntry,
   utbotExitReason,
 } from "./strategy.js";
 import { loadPositions, savePositions } from "./state/positionStore.js";
@@ -801,13 +800,15 @@ function releasePositionsWithInvalidTargets() {
   let released = false;
   for (const pos of [...openPositions]) {
     if (pos.partialTakeProfitPrice === undefined || pos.finalTakeProfitPrice === undefined) continue;
-    const problem = targetsNotBeyondEntry(
-      pos.side === "bid" ? "long" : "short",
-      pos.entryPrice,
-      pos.partialTakeProfitPrice,
-      pos.finalTakeProfitPrice
-    );
-    if (!problem) continue;
+    // Only a target on the wrong side of entry is a problem. One target used as
+    // both stages (MRC, value area, Supertrend pullback, a VSTOP_EXIT_TP_PCT
+    // take-profit) is fine -- the old two-stage check released every such
+    // position on each restart (2026-12-12).
+    const long = pos.side === "bid";
+    const p1 = pos.partialTakeProfitPrice;
+    const p2 = pos.finalTakeProfitPrice;
+    const ok = long ? p1 > pos.entryPrice && p2 >= p1 : p1 < pos.entryPrice && p2 <= p1;
+    if (ok) continue;
     removePosition(pos);
     released = true;
     untrackedWarned.add(pos.market); // this message replaces the generic untracked-position one
