@@ -1,4 +1,4 @@
-import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle, journalOpenTrade } from "./journal.js";
+import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle, journalOpenTrade, journalCloseStale } from "./journal.js";
 import { config, intervalFor, withInterval } from "./config.js";
 import { logger, logDecision } from "./logger.js";
 import { VulcanClient, type LivePosition } from "./execution/vulcanClient.js";
@@ -681,6 +681,9 @@ async function reconcilePositions(vulcan: VulcanClient) {
     );
   }
   if (adopted) savePositions(openPositions);
+  // Journal trades Phoenix no longer has: closed while untracked (or by hand).
+  const stale = journalCloseStale((m, side) => live.some((p) => p.market === m && (p.side === "bid") === (side === "long")));
+  if (stale.length) logger.info("Journal: marked trades closed that Phoenix no longer has open", { trades: stale });
   return live;
 }
 

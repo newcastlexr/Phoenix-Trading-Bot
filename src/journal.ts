@@ -181,6 +181,24 @@ export function journalOpenTrade(market: string, side: "bid" | "ask"): { t: JTra
   return null;
 }
 
+/**
+ * Trades the journal still has open but Phoenix no longer does (they closed
+ * while the bot wasn't tracking them, or by hand): mark them closed now, exit
+ * price unknown, so they stop showing as open and stop blocking new setups.
+ */
+export function journalCloseStale(stillOpen: (market: string, side: "long" | "short") => boolean): string[] {
+  const closed: string[] = [];
+  for (const t of j.trades) {
+    if (t.closedAt !== undefined || stillOpen(t.market, t.side)) continue;
+    t.closedAt = sec();
+    t.kind = "closed (not tracked)";
+    t.est = true;
+    closed.push(`${t.market} ${t.side}`);
+  }
+  if (closed.length) save();
+  return closed;
+}
+
 /** Was the bot in a trade on this market at any moment between tFrom and tTo (unix seconds)? */
 export function journalInTradeBetween(market: string, tFrom: number, tTo: number): boolean {
   return j.trades.some((t) => t.market === market && t.openedAt < tTo && (t.closedAt === undefined || t.closedAt >= tFrom));
