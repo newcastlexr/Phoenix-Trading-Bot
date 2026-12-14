@@ -32,6 +32,8 @@ const AVPT_ARGS = ["15m,1h,4h"];
 const VA_RUN_ID = "2026-12-09-value-area-reentry-edge";
 // Supertrend pullback test (owner's Fib idea): same one-off rules. STFIB_TEST=false skips it.
 const STFIB_RUN_ID = "2026-12-10-supertrend-fib-sma9-36";
+// Mean-reversion half-life filter + Kelly sizing test: same one-off rules. OU_TEST=false skips it.
+const OU_RUN_ID = "2026-12-14-ou-half-life";
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
@@ -142,7 +144,9 @@ export function runBacktestOnceInBackground(): void {
   const va = process.env.VA_TEST !== "false" && !existsSync(vaMarker);
   const stfibMarker = join(markerDir, `stfib-posted-${STFIB_RUN_ID}`);
   const stfib = process.env.STFIB_TEST !== "false" && !existsSync(stfibMarker);
-  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher && !avpt && !va && !stfib) return;
+  const ouMarker = join(markerDir, `ou-posted-${OU_RUN_ID}`);
+  const ou = process.env.OU_TEST !== "false" && !existsSync(ouMarker);
+  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher && !avpt && !va && !stfib && !ou) return;
   running = true;
 
   const script = join(dirname(fileURLToPath(import.meta.url)), "backtest.js");
@@ -293,6 +297,20 @@ export function runBacktestOnceInBackground(): void {
         if (r.err) await notifyDiscord(`⚠️ **Supertrend pullback test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
         mkdirSync(markerDir, { recursive: true });
         writeFileSync(stfibMarker, new Date().toISOString());
+      }
+      if (ou) {
+        logger.info("Running the mean-reversion half-life test in the background; results go to Discord");
+        const r = await runChild(join(dirname(fileURLToPath(import.meta.url)), "ouTest.js"), [], process.env);
+        if (r.out) {
+          logger.info(`Mean-reversion half-life test results:\n${r.out}`);
+          await notifyDiscord(
+            "🧪 **Mean-reversion half-life filter + Kelly sizing -- backtest** -- MRC and value area, only on coins that have been snapping back quickly, vs today; plus the Kelly bet size for each. Replayed on past candles only; no trades were placed and no settings changed."
+          );
+          for (const chunk of discordChunks(r.out)) await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        if (r.err) await notifyDiscord(`⚠️ **Half-life test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(ouMarker, new Date().toISOString());
       }
     } catch (e) {
       logger.warn("Couldn't post backtest results", {
