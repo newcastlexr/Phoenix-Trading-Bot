@@ -233,6 +233,11 @@ export const config = {
       stop: numEnv("STPB_STOP", 0.886),
       tp: numEnv("STPB_TP", 0.618),
       wait: Math.max(1, Math.round(numEnv("STPB_WAIT", 24))),
+      // Don't chase: skip if price has already run past the entry level by more
+      // than this share of the room between the level and the stop (the backtest
+      // fills at the level; live, a spike between checks once filled PANW with
+      // 3% of the stop room left -- 2026-12-19).
+      maxChase: numEnv("STPB_MAX_CHASE", 0.25),
     },
     forecast: {
       lookback: numEnv("FORECAST_LOOKBACK", 100),

@@ -689,6 +689,15 @@ export function evaluateStPullbackEntry(market: string, candles: Candle[], curre
   if (long ? currentPrice <= lv.stop : currentPrice >= lv.stop) {
     return { market, action: "hold", reason: `Supertrend pullback: price ${px(currentPrice)} is already past the stop ${px(lv.stop)} -- skipped` };
   }
+  const room = Math.abs(lv.entry - lv.stop);
+  const overshoot = Math.abs(currentPrice - lv.entry);
+  if (overshoot > p.maxChase * room) {
+    return {
+      market,
+      action: "hold",
+      reason: `Supertrend pullback: price ${px(currentPrice)} ran ${Math.round((100 * overshoot) / room)}% of the way from the ${p.entry} level ${px(lv.entry)} to the stop ${px(lv.stop)} -- too late to enter (limit ${Math.round(p.maxChase * 100)}%)`,
+    };
+  }
   return {
     market,
     action: long ? "enter_long" : "enter_short",
