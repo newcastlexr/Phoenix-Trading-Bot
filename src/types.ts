@@ -71,6 +71,8 @@ export interface OpenPosition {
   openedAt: number;
   /** Unix ms after which the bot closes the trade (harmonic time limit). */
   deadline?: number;
+  /** Opened by a LIMIT_ENTRIES limit order (its stop is checked strictly: closed if it can't be placed). */
+  viaLimit?: boolean;
 }
 
 export interface TradeDecision {
@@ -87,6 +89,8 @@ export interface TradeDecision {
   signalTime?: number;
   /** Close the trade if it's still open this long after entry (harmonic time limit). */
   maxHoldMs?: number;
+  /** LIMIT_ENTRIES: rest a limit order at this price instead of entering at market. */
+  limitPrice?: number;
 }
 
 export type TradeStrategy = "divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea" | "stpullback";

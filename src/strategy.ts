@@ -609,12 +609,26 @@ export function evaluateValueAreaEntry(market: string, candles: Candle[], curren
   }
   const long = armed === 1;
   const line = long ? lv.val : lv.vah;
-  if (long ? currentPrice > line : currentPrice < line) {
-    return { market, action: "hold", reason: `Value area: re-entered from ${long ? "below" : "above"}; waiting for price ${px(currentPrice)} to reach the ${long ? "low" : "high"} line ${px(line)} (${lines})` };
-  }
   const width = lv.vah - lv.val;
   const stop = line - (long ? 1 : -1) * v.stopWidth * width;
   const target = long ? lv.vah : lv.val;
+  if (config.limitEntries && (long ? currentPrice > line : currentPrice < line)) {
+    // LIMIT_ENTRIES: rest a limit order at the line now instead of waiting to see price there.
+    return {
+      market,
+      action: long ? "enter_long" : "enter_short",
+      strategy: "valuearea",
+      signalTime: armedAt,
+      limitPrice: line,
+      reason: `Value area (${config.candleInterval}, ${label} profile): a candle closed back inside through the ${long ? "low" : "high"} line -- limit ${long ? "buy" : "sell"} resting at the line ${px(line)}. Take profit at the opposite line ${px(target)}; stop ${Math.round(v.stopWidth * 100)}% of the value area past the line at ${px(stop)}. POC ${px(lv.poc)}`,
+      stopLossPrice: stop,
+      partialTakeProfitPrice: target,
+      finalTakeProfitPrice: target,
+    };
+  }
+  if (long ? currentPrice > line : currentPrice < line) {
+    return { market, action: "hold", reason: `Value area: re-entered from ${long ? "below" : "above"}; waiting for price ${px(currentPrice)} to reach the ${long ? "low" : "high"} line ${px(line)} (${lines})` };
+  }
   if (long ? currentPrice <= stop : currentPrice >= stop) {
     return { market, action: "hold", reason: `Value area: price ${px(currentPrice)} is already past the stop ${px(stop)} -- skipped` };
   }
@@ -624,6 +638,8 @@ export function evaluateValueAreaEntry(market: string, candles: Candle[], curren
     strategy: "valuearea",
     signalTime: armedAt,
     reason: `Value area (${config.candleInterval}, ${label} profile): a candle closed back inside through the ${long ? "low" : "high"} line, and price ${px(currentPrice)} came back to it at ${px(line)}. Take profit at the opposite line ${px(target)}; stop ${Math.round(v.stopWidth * 100)}% of the value area past the line at ${px(stop)}. POC ${px(lv.poc)}`,
+    // Price is already at/through the line: a limit at the line fills right away at the line or better.
+    ...(config.limitEntries ? { limitPrice: line } : {}),
     stopLossPrice: stop,
     partialTakeProfitPrice: target,
     finalTakeProfitPrice: target,
@@ -684,6 +700,20 @@ export function evaluateStPullbackEntry(market: string, candles: Candle[], curre
   if (!lv) return { market, action: "hold", reason: `Supertrend pullback: no full swing around the SMA ${p.swingSma} yet` };
   const swing = `swing ${px(lv.start)} -> ${px(lv.end)} (stretches around the SMA ${p.swingSma})`;
   if (long ? currentPrice > lv.entry : currentPrice < lv.entry) {
+    if (config.limitEntries) {
+      // LIMIT_ENTRIES: rest a limit order at the level now (re-placed if the swing grows).
+      return {
+        market,
+        action: long ? "enter_long" : "enter_short",
+        strategy: "stpullback",
+        signalTime: c[f].time,
+        limitPrice: lv.entry,
+        reason: `Supertrend pullback (${config.candleInterval}): flipped ${long ? "green" : "red"} at ${candleTime(c, f)} -- limit ${long ? "buy" : "sell"} resting at the ${p.entry} Fib level ${px(lv.entry)} of the ${swing}. Stop at ${p.stop} (${px(lv.stop)}); take-profit at -${p.tp} (${px(lv.tp)})`,
+        stopLossPrice: lv.stop,
+        partialTakeProfitPrice: lv.tp,
+        finalTakeProfitPrice: lv.tp,
+      };
+    }
     return { market, action: "hold", reason: `Supertrend pullback: flipped ${long ? "green" : "red"} at ${candleTime(c, f)}; waiting for price ${px(currentPrice)} to come back to the ${p.entry} level ${px(lv.entry)} -- ${swing}` };
   }
   if (long ? currentPrice <= lv.stop : currentPrice >= lv.stop) {
@@ -704,6 +734,7 @@ export function evaluateStPullbackEntry(market: string, candles: Candle[], curre
     strategy: "stpullback",
     signalTime: c[f].time,
     reason: `Supertrend pullback (${config.candleInterval}): flipped ${long ? "green" : "red"} at ${candleTime(c, f)}, and price ${px(currentPrice)} came back to the ${p.entry} Fib level ${px(lv.entry)} of the ${swing}. Stop at ${p.stop} (${px(lv.stop)}); take-profit at -${p.tp} (${px(lv.tp)})`,
+    ...(config.limitEntries ? { limitPrice: lv.entry } : {}),
     stopLossPrice: lv.stop,
     partialTakeProfitPrice: lv.tp,
     finalTakeProfitPrice: lv.tp,

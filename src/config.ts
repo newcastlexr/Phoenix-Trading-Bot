@@ -265,6 +265,10 @@ export const config = {
   // `vulcan paper buy --help` output that paper mode has neither flag, so
   // paper trades can't actually simulate isolated vs. cross margin.
   isolatedMargin: strEnv("ISOLATED_MARGIN", "true").trim().toLowerCase() !== "false",
+  // LIMIT_ENTRIES=true: value-area and Supertrend-pullback entries rest as
+  // limit orders at their line instead of a market order when price gets
+  // there (maker fee, fills at the line or better). Off by default.
+  limitEntries: strEnv("LIMIT_ENTRIES", "false").trim().toLowerCase() === "true",
 
   risk: {
     // % of account equity risked on a single trade (position size is

@@ -1,7 +1,7 @@
 import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle, journalOpenTrade, journalCloseStale } from "./journal.js";
 import { config, intervalFor, withInterval } from "./config.js";
 import { logger, logDecision } from "./logger.js";
-import { VulcanClient, type LivePosition } from "./execution/vulcanClient.js";
+import { VulcanClient, isEntryOrder, type LivePosition, type OpenOrder } from "./execution/vulcanClient.js";
 import { planTakeProfits } from "./takeProfitPlan.js";
 import { CircuitBreaker } from "./risk/circuitBreaker.js";
 import { marginForNotional, sizePosition } from "./risk/riskManager.js";
@@ -22,6 +22,7 @@ import {
   utbotExitReason,
 } from "./strategy.js";
 import { loadPositions, savePositions } from "./state/positionStore.js";
+import { loadPending, savePending, type PendingEntry } from "./state/pendingStore.js";
 import { notifyDiscord } from "./notify/discord.js";
 import { guardDisk } from "./diskGuard.js";
 import { runBacktestOnceInBackground } from "./autoBacktest.js";
@@ -36,6 +37,9 @@ import { isTrendStrategy, type Candle, type OpenPosition, type TradeDecision } f
 // it. reconcilePositions() still runs every cycle on top of this to prune
 // anything vulcan no longer reports as open and sync sizes.
 const openPositions: OpenPosition[] = loadPositions();
+// LIMIT_ENTRIES: entry orders resting on Phoenix / the paper ledger.
+const pending: PendingEntry[] = loadPending();
+const unknownOrderWarned = new Set<string>();
 const circuitBreaker = new CircuitBreaker();
 // Markets already announced as having an untracked open position, so the
 // Discord warning fires once per position rather than every cycle.
@@ -118,6 +122,9 @@ async function runCycleInner(vulcan: VulcanClient) {
   // from a previous run, closes a position without this array knowing --
   // drop anything we're tracking that isn't actually open anymore.
   const livePositions = await reconcilePositions(vulcan);
+  // LIMIT_ENTRIES fills/cancels, then make sure every live position has its stop on Phoenix.
+  const orders = await managePending(vulcan, livePositions);
+  if (config.mode === "live" && orders) await ensureStops(vulcan, orders, livePositions);
 
   // --- 2. Equity + circuit breaker check ---
   const equityUsd = await vulcan.getEquityUsd(livePositions); // main account + isolated positions
@@ -134,6 +141,7 @@ async function runCycleInner(vulcan: VulcanClient) {
     for (const pos of [...openPositions]) {
       await flattenPosition(vulcan, pos, "circuit breaker tripped");
     }
+    for (const p of [...pending]) await cancelPending(vulcan, p, "circuit breaker tripped");
     return; // do not evaluate new entries this cycle or any cycle until reset() is called
   }
 
@@ -408,18 +416,32 @@ async function runCycleInner(vulcan: VulcanClient) {
       }
       if (decision.action === "hold") decision = { market, action: "hold", reason: holdReasons.join("; ") };
 
+      const pend = pending.find((p) => p.market === market);
       if (decision.action === "hold") {
+        if (pend) await cancelPending(vulcan, pend, `setup no longer valid -- ${decision.reason.slice(0, 200)}`);
         logDecision({ market, action: "hold", inputs: { currentPrice }, reasoning: decision.reason });
         continue;
       }
       stage = "ordering";
 
       const side = decision.action === "enter_long" ? "bid" : "ask";
+      const wantsLimit = config.limitEntries && decision.limitPrice !== undefined;
+      if (pend) {
+        const same =
+          wantsLimit && pend.side === side && pend.strategy === decision.strategy && Math.abs(pend.price - decision.limitPrice!) / pend.price <= 0.0005;
+        if (same) {
+          logDecision({ market, action: "hold", inputs: { currentPrice }, reasoning: `Limit ${side === "bid" ? "buy" : "sell"} resting at $${pend.price} (${pend.strategy})` });
+          continue;
+        }
+        await cancelPending(vulcan, pend, wantsLimit ? `level moved to $${+decision.limitPrice!.toPrecision(6)} -- re-placing` : "a market entry took its place");
+      }
+      const entryPrice = wantsLimit ? decision.limitPrice! : currentPrice;
       const sizing = sizePosition({
         equityUsd,
-        entryPrice: currentPrice,
+        entryPrice,
         stopLossPrice: decision.stopLossPrice!,
-        openPositions,
+        // Resting limit orders count like positions (slots and margin).
+        openPositions: [...openPositions, ...pendingAsPositions()],
         market,
         // Live: margin Phoenix actually holds across every open position.
         // Includes trades opened earlier in this same cycle via the tracked
@@ -427,7 +449,8 @@ async function runCycleInner(vulcan: VulcanClient) {
         committedMarginUsd:
           config.mode === "live"
             ? livePositions.reduce((sum, p) => sum + (p.collateralUsd ?? 0), 0) +
-              openPositions.filter((p) => !livePositions.some((l) => l.market === p.market)).reduce((sum, p) => sum + p.collateralUsd, 0)
+              openPositions.filter((p) => !livePositions.some((l) => l.market === p.market)).reduce((sum, p) => sum + p.collateralUsd, 0) +
+              pending.reduce((sum, p) => sum + p.collateralUsd, 0)
             : undefined,
         freeCollateralUsd:
           config.mode === "live" && vulcan.freeCollateralUsd !== null ? vulcan.freeCollateralUsd - spentThisCycleUsd : undefined,
@@ -440,6 +463,12 @@ async function runCycleInner(vulcan: VulcanClient) {
           inputs: { currentPrice, decision },
           reasoning: `Signal valid but risk check blocked entry: ${sizing.reason}`,
         });
+        continue;
+      }
+
+      if (wantsLimit) {
+        await placePendingEntry(vulcan, decision, side, sizing.sizeUsd!);
+        spentThisCycleUsd += marginForNotional(sizing.sizeUsd!);
         continue;
       }
 
@@ -856,3 +885,231 @@ main().catch(async (err) => {
   await notifyDiscord(`🛑 **Bot stopped on a fatal error** -- it is not trading.\n${message}`);
   process.exit(1);
 });
+
+// ---------------------------------------------------------------------------
+// LIMIT_ENTRIES (owner's request, 2026-12-19): value-area and pullback entries
+// rest as limit orders at their line. The strategy re-confirms the setup every
+// cycle: same price -> leave it; moved -> cancel and re-place; gone -> cancel.
+// A fill shows up as a Phoenix position in that market, which becomes a
+// managed position with its stop and take-profit.
+
+function pendingAsPositions(): OpenPosition[] {
+  return pending.map((p) => ({
+    market: p.market,
+    side: p.side,
+    size: p.tokens,
+    originalSize: p.tokens,
+    collateralUsd: p.collateralUsd,
+    entryPrice: p.price,
+    stopLossPrice: p.stopLossPrice,
+    partialTaken: false,
+    strategy: p.strategy,
+    openedAt: p.placedAt,
+  }));
+}
+
+async function placePendingEntry(vulcan: VulcanClient, decision: TradeDecision, side: "bid" | "ask", sizeUsd: number) {
+  const market = decision.market;
+  const price = decision.limitPrice!;
+  const { tokens } = await vulcan.placeLimitOrder({
+    market,
+    side,
+    sizeUsd,
+    price,
+    stopLossPrice: decision.stopLossPrice!,
+    takeProfitPrice: decision.finalTakeProfitPrice,
+  });
+  let orderId: string | undefined;
+  try {
+    const mine = (await vulcan.listOrders()).filter((o) => o.market === market && o.side === side && isEntryOrder(o));
+    if (mine.length === 1) orderId = mine[0].orderId;
+  } catch {
+    /* found on the next cycle */
+  }
+  const entry: PendingEntry = {
+    market,
+    side,
+    strategy: decision.strategy ?? "valuearea",
+    orderId,
+    price,
+    tokens,
+    collateralUsd: marginForNotional(tokens * price),
+    stopLossPrice: decision.stopLossPrice!,
+    partialTakeProfitPrice: decision.partialTakeProfitPrice,
+    finalTakeProfitPrice: decision.finalTakeProfitPrice,
+    signalTime: decision.signalTime,
+    reason: decision.reason,
+    placedAt: Date.now(),
+  };
+  pending.push(entry);
+  savePending(pending);
+  logDecision({ market, action: decision.action, inputs: { limitPrice: price, tokens, stopLossPrice: entry.stopLossPrice, finalTakeProfitPrice: entry.finalTakeProfitPrice }, reasoning: decision.reason });
+  void notifyDiscord(
+    `📌 **Limit ${side === "bid" ? "buy" : "sell"} placed: ${market}** at $${+price.toPrecision(6)} -- ${tokens} tokens ($${(tokens * price).toFixed(2)} position, $${entry.collateralUsd.toFixed(2)} of your money), stop $${+entry.stopLossPrice.toPrecision(6)}${
+      entry.finalTakeProfitPrice !== undefined ? `, take-profit $${+entry.finalTakeProfitPrice.toPrecision(6)}` : ""
+    }. Fills only if price comes to it.\n${decision.reason}`
+  );
+}
+
+async function cancelPending(vulcan: VulcanClient, p: PendingEntry, why: string) {
+  try {
+    if (p.orderId) await vulcan.cancelOrders(p.market, [p.orderId]);
+    else {
+      const ids = (await vulcan.listOrders()).filter((o) => o.market === p.market && o.side === p.side && isEntryOrder(o)).map((o) => o.orderId);
+      await vulcan.cancelOrders(p.market, ids);
+    }
+  } catch (err) {
+    // Keep it on the list: if it can't be cancelled it may still fill, and the next cycle must notice.
+    logger.warn("Couldn't cancel a resting limit order -- will retry next cycle", { market: p.market, error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+  // If it filled just before the cancel, keep it listed: the next cycle turns the fill into a managed position.
+  try {
+    if ((await vulcan.listOpenPositions()).some((l) => l.market === p.market && l.side === p.side)) {
+      logger.info("Limit order had already filled before the cancel -- picking up the position next cycle", { market: p.market });
+      return;
+    }
+  } catch {
+    return; // can't tell -- decide next cycle
+  }
+  pending.splice(pending.indexOf(p), 1);
+  savePending(pending);
+  logger.info("Cancelled resting limit order", { market: p.market, price: p.price, why });
+}
+
+/**
+ * Each cycle: notice fills (a position now open in that market), drop orders
+ * that are gone, cancel everything if LIMIT_ENTRIES was switched off, and
+ * cancel any order older than 48h. Returns the order list (live) for the
+ * stop check, or null if it couldn't be read.
+ */
+async function managePending(vulcan: VulcanClient, livePositions: LivePosition[]): Promise<OpenOrder[] | null> {
+  if (config.mode === "paper") {
+    if (!config.limitEntries && !pending.length) return null;
+    await vulcan.paperReconcile().catch((err) => logger.warn("paper reconcile failed", { error: err instanceof Error ? err.message : String(err) }));
+  }
+  let orders: OpenOrder[];
+  try {
+    orders = await vulcan.listOrders();
+  } catch (err) {
+    logger.warn("Couldn't read the order list this cycle", { error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
+  for (const p of [...pending]) {
+    const entryOrders = orders.filter((o) => o.market === p.market && isEntryOrder(o));
+    const mine = p.orderId ? entryOrders.filter((o) => o.orderId === p.orderId) : entryOrders.filter((o) => o.side === p.side);
+    const live = livePositions.find((l) => l.market === p.market && l.side === p.side);
+    if (live && !openPositions.some((o) => o.market === p.market)) {
+      // Filled (fully or partly): stop resting the rest and manage the position.
+      if (mine.length) await vulcan.cancelOrders(p.market, mine.map((o) => o.orderId)).catch(() => undefined);
+      const size = Number.isFinite(live.sizeTokens) && live.sizeTokens > 0 ? live.sizeTokens : p.tokens;
+      const pos: OpenPosition = {
+        market: p.market,
+        side: p.side,
+        size,
+        originalSize: size,
+        collateralUsd: live.collateralUsd ?? p.collateralUsd,
+        entryPrice: p.price,
+        stopLossPrice: p.stopLossPrice,
+        partialTakeProfitPrice: p.partialTakeProfitPrice,
+        finalTakeProfitPrice: p.finalTakeProfitPrice,
+        partialTaken: false,
+        strategy: p.strategy,
+        openedAt: Date.now(),
+        viaLimit: true,
+      };
+      openPositions.push(pos);
+      journalOpen(pos);
+      if (p.signalTime !== undefined) signalActed.set(`${p.strategy}:${p.market}`, p.signalTime);
+      pending.splice(pending.indexOf(p), 1);
+      savePending(pending);
+      savePositions(openPositions);
+      logger.info("Limit entry filled -- now a managed position", { market: p.market, side: p.side, price: p.price, size, partial: size < p.tokens * 0.999 });
+      void notifyDiscord(
+        `✅ **Limit ${p.side === "bid" ? "buy" : "sell"} filled: ${p.market}** at $${+p.price.toPrecision(6)} or better -- ${size}${size < p.tokens * 0.999 ? ` of ${p.tokens}` : ""} tokens (${p.strategy}). Stop $${+p.stopLossPrice.toPrecision(6)}${
+          p.finalTakeProfitPrice !== undefined ? `, take-profit $${+p.finalTakeProfitPrice.toPrecision(6)}` : ""
+        }.`
+      );
+      if (config.mode === "live") {
+        await ensureStops(vulcan, orders, livePositions, [pos]);
+        if (openPositions.includes(pos) && pos.partialTakeProfitPrice !== undefined) {
+          await placeNativeTakeProfits(vulcan, pos, p.price, live).catch((err) =>
+            logger.warn("Couldn't place take-profit after a limit fill -- will retry next cycle", { market: p.market, error: err instanceof Error ? err.message : String(err) })
+          );
+        }
+      }
+      continue;
+    }
+    if (!mine.length) {
+      // Gone with no position: cancelled on phoenix.trade, rejected or expired.
+      pending.splice(pending.indexOf(p), 1);
+      savePending(pending);
+      logger.info("Resting limit order no longer on the book (and no position) -- dropped", { market: p.market, price: p.price });
+      continue;
+    }
+    if (!p.orderId && mine.length === 1) {
+      p.orderId = mine[0].orderId;
+      savePending(pending);
+    }
+    if (!config.limitEntries) await cancelPending(vulcan, p, "LIMIT_ENTRIES is off");
+    else if (Date.now() - p.placedAt > 48 * 3600 * 1000) await cancelPending(vulcan, p, "resting for over 48 hours");
+  }
+  // Entry orders the bot doesn't know about: never cancelled automatically (they may be yours) -- flagged once.
+  for (const o of orders.filter(isEntryOrder)) {
+    const known = pending.some((p) => p.market === o.market && (p.orderId ? p.orderId === o.orderId : p.side === o.side));
+    if (!known && !unknownOrderWarned.has(o.orderId)) {
+      unknownOrderWarned.add(o.orderId);
+      logger.warn("Resting order on the exchange the bot didn't place (or forgot)", { market: o.market, side: o.side, price: o.price, orderId: o.orderId });
+      void notifyDiscord(`ℹ️ **${o.market}: a ${o.side === "bid" ? "buy" : "sell"} order at $${o.price} is resting that the bot isn't tracking.** If it's not yours, cancel it on phoenix.trade -- if it fills, the bot won't manage that position.`);
+    }
+  }
+  return orders;
+}
+
+/**
+ * Live: every open position must have a stop-loss order on Phoenix. A
+ * missing one is placed (trade set-tpsl --sl); if that fails, the position
+ * is closed rather than left unprotected.
+ */
+const stopMissing = new Map<string, number>();
+async function ensureStops(vulcan: VulcanClient, orders: OpenOrder[], livePositions: LivePosition[], only?: OpenPosition[]) {
+  const toCheck = (only ?? [...openPositions]).filter((pos) => livePositions.some((l) => l.market === pos.market && l.side === pos.side));
+  // An order list with no stops at all while several positions are open is more
+  // likely a bad read than every stop vanishing -- skip this cycle.
+  if (!only && toCheck.length >= 2 && !orders.some((o) => o.isStopLoss)) {
+    logger.warn("Order list shows no stop-loss orders at all -- skipping the stop check this cycle", { positions: toCheck.length });
+    return;
+  }
+  for (const pos of toCheck) {
+    if (orders.some((o) => o.market === pos.market && o.isStopLoss)) {
+      stopMissing.delete(pos.market);
+      continue;
+    }
+    const misses = (stopMissing.get(pos.market) ?? 0) + 1;
+    stopMissing.set(pos.market, misses);
+    try {
+      await vulcan.setStopLoss(pos.market, pos.stopLossPrice);
+      stopMissing.delete(pos.market);
+      logger.warn("Position had no stop-loss on Phoenix -- placed one", { market: pos.market, stop: pos.stopLossPrice });
+      void notifyDiscord(`🛡️ **${pos.market}: no stop-loss was on Phoenix -- placed one at $${+pos.stopLossPrice.toPrecision(6)}.**`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Positions from market orders get their stop at entry and always have had one:
+      // alert, but don't close them over what may be a misread order list.
+      if (!pos.viaLimit) {
+        if (misses === 1) void notifyDiscord(`⚠️ **${pos.market}: the bot can't see a stop-loss on Phoenix and couldn't add one** (${msg.slice(0, 160)}). Check it on phoenix.trade.`);
+        logger.error("No stop-loss visible on Phoenix and couldn't place one", { market: pos.market, error: msg });
+        continue;
+      }
+      // Close only once it's been missing on two checks in a row (not on one odd read).
+      if (misses < 2) {
+        logger.warn("No stop-loss on Phoenix and couldn't place one -- trying again next cycle before closing", { market: pos.market, error: msg });
+        continue;
+      }
+      logger.error("Couldn't place a missing stop-loss -- closing the position", { market: pos.market, error: msg });
+      void notifyDiscord(`⚠️ **${pos.market}: no stop-loss on Phoenix and the bot couldn't add one -- closing the position** (${msg.slice(0, 200)})`);
+      stopMissing.delete(pos.market);
+      await flattenPosition(vulcan, pos, "no stop-loss on Phoenix and one couldn't be placed");
+    }
+  }
+}

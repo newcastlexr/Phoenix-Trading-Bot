@@ -175,6 +175,52 @@ function toPositionSizeUsd(raw: Record<string, unknown>): number {
  * reads as "nothing is open", which makes the bot forget real positions and
  * buy again. A thrown error just fails the cycle, which is the safe outcome.
  */
+/** A resting order on Phoenix (or the paper ledger). */
+export interface OpenOrder {
+  orderId: string;
+  market: string;
+  side: Side;
+  price: number;
+  /** Tokens still unfilled. */
+  sizeRemaining: number;
+  reduceOnly: boolean;
+  isStopLoss: boolean;
+  isTakeProfit: boolean;
+}
+
+/** An entry order: not a take-profit/stop trigger and not reduce-only. */
+export const isEntryOrder = (o: OpenOrder) => !o.reduceOnly && !o.isStopLoss && !o.isTakeProfit;
+
+/**
+ * `vulcan trade orders -o json` (verified 2026-12-19): data.orders[] with
+ * subaccount_index, symbol, side "Buy"/"Sell", order_id, price and
+ * size_remaining as decimal strings, reduce_only, is_stop_loss,
+ * is_take_profit. Paper's shape isn't verified -- read defensively.
+ */
+export function parseOrderList(data: unknown): OpenOrder[] {
+  const d = data as Record<string, unknown> | unknown[] | null;
+  const rows = (Array.isArray(d) ? d : ((d as Record<string, unknown>)?.orders ?? (d as Record<string, unknown>)?.open_orders ?? [])) as Array<Record<string, unknown>>;
+  if (!Array.isArray(rows)) return [];
+  const out: OpenOrder[] = [];
+  for (const r of rows) {
+    const id = firstDefined(r.order_id, r.orderId, r.id, r.client_order_id);
+    const sym = firstDefined(r.symbol, r.market);
+    const sideRaw = String(firstDefined(r.side, r.direction) ?? "").toLowerCase();
+    if (id === undefined || sym === undefined) continue;
+    out.push({
+      orderId: String(id),
+      market: String(sym).replace(/\s*\[iso\]\s*$/i, "").trim(),
+      side: sideRaw.startsWith("b") || sideRaw === "bid" || sideRaw === "long" ? "bid" : "ask",
+      price: Number(firstDefined(r.price, r.limit_price) ?? NaN),
+      sizeRemaining: Number(firstDefined(r.size_remaining, r.remaining, r.size, r.tokens) ?? NaN),
+      reduceOnly: Boolean(r.reduce_only ?? r.reduceOnly ?? false),
+      isStopLoss: Boolean(r.is_stop_loss ?? r.isStopLoss ?? false),
+      isTakeProfit: Boolean(r.is_take_profit ?? r.isTakeProfit ?? false),
+    });
+  }
+  return out;
+}
+
 export interface LivePosition {
   market: string;
   side: Side;
@@ -518,6 +564,81 @@ export class VulcanClient {
     const result = await runVulcan(args);
     logger.info("Placed take-profit orders on Phoenix", { market, levels, result });
     return result;
+  }
+
+  private lotDecimals = new Map<string, number>();
+
+  /** Base-lot decimals for a market (`market info`: base_lots_decimals; SOL = 2, so 1 lot = 0.01 SOL). */
+  async baseLotDecimals(market: string): Promise<number> {
+    const cached = this.lotDecimals.get(market);
+    if (cached !== undefined) return cached;
+    const data = await runVulcan<Record<string, unknown>>(["market", "info", market]);
+    const dec = Number(data?.base_lots_decimals);
+    if (!Number.isInteger(dec) || dec < 0 || dec > 12) throw new Error(`market info ${market}: unexpected base_lots_decimals ${JSON.stringify(data?.base_lots_decimals)}`);
+    this.lotDecimals.set(market, dec);
+    return dec;
+  }
+
+  /**
+   * LIMIT_ENTRIES: a resting limit order to open a position.
+   * Live: `vulcan trade limit-buy|limit-sell SYMBOL SIZE_IN_BASE_LOTS PRICE`
+   * (verified help, 2026-12-19) with --isolated --collateral like market
+   * entries. The stop is attached with --sl; Vulcan's guide says not to rely
+   * on same-call TP/SL for isolated limit orders, so the bot also checks each
+   * cycle that every position has its stop (ensureStops in main). Paper:
+   * `paper buy|sell --type limit --price --size --sl --tp` -- paper keeps the
+   * TP/SL pending until the order fills.
+   * Returns the size actually sent, in tokens (rounded down to whole lots).
+   */
+  async placeLimitOrder(p: { market: string; side: Side; sizeUsd: number; price: number; stopLossPrice: number; takeProfitPrice?: number }): Promise<{ tokens: number; result: unknown }> {
+    const dec = await this.baseLotDecimals(p.market);
+    const lots = Math.floor((p.sizeUsd / p.price) * 10 ** dec);
+    if (lots < 1) throw new Error(`Limit order too small: $${p.sizeUsd.toFixed(2)} at $${p.price} is under one lot`);
+    const tokens = lots / 10 ** dec;
+    const price = String(Number(p.price.toPrecision(8))); // vulcan snaps to tick
+    const sl = String(Number(p.stopLossPrice.toPrecision(8)));
+    const dir = p.side === "bid" ? "buy" : "sell";
+    let result: unknown;
+    if (this.isLive) {
+      const args = ["trade", `limit-${dir}`, p.market, String(lots), price, "--sl", sl, "-y", ...this.walletArgs()];
+      if (config.isolatedMargin) args.push("--isolated", "--collateral", marginForNotional(tokens * p.price).toFixed(2));
+      result = await runVulcan(args);
+    } else {
+      const args = ["paper", dir, p.market, "--type", "limit", "--price", price, "--size", String(lots), "--sl", sl];
+      if (p.takeProfitPrice !== undefined) args.push("--tp", String(Number(p.takeProfitPrice.toPrecision(8))));
+      result = await runVulcan(args);
+    }
+    logger.info("Placed limit entry order", { ...p, lots, tokens, result });
+    return { tokens, result };
+  }
+
+  /** Every resting order (entries and take-profit/stop triggers). */
+  async listOrders(): Promise<OpenOrder[]> {
+    const data = this.isLive ? await runVulcan<unknown>(["trade", "orders", ...this.walletArgs()]) : await runVulcan<unknown>(["paper", "orders"]);
+    return parseOrderList(data);
+  }
+
+  /**
+   * Cancels specific orders by ID. Never cancel-all in live mode: that would
+   * also remove the take-profit and stop orders on open positions.
+   */
+  async cancelOrders(market: string, orderIds: string[]): Promise<void> {
+    if (!orderIds.length) return;
+    if (this.isLive) await runVulcan(["trade", "cancel", market, ...orderIds, "-y", ...this.walletArgs()]);
+    else await runVulcan(["paper", "cancel", market, ...orderIds]);
+    logger.info("Cancelled orders", { market, orderIds });
+  }
+
+  /** Paper: fill resting paper limit orders against live prices. */
+  async paperReconcile(): Promise<void> {
+    if (!this.isLive) await runVulcan(["paper", "reconcile"]);
+  }
+
+  /** Live: put a stop-loss on an existing position (`trade set-tpsl --sl`). */
+  async setStopLoss(market: string, price: number): Promise<void> {
+    const sl = String(Number(price.toPrecision(8)));
+    const result = await runVulcan(["trade", "set-tpsl", market, "--sl", sl, "-y", ...this.walletArgs()]);
+    logger.info("Placed stop-loss on Phoenix", { market, price, result });
   }
 
   async listOpenPositions(): Promise<LivePosition[]> {
