@@ -320,6 +320,32 @@ export async function pushIfDue(force = false) {
   }
 }
 
+/**
+ * One-off clean-up (owner's request, 2026-12-30): trades the journal got from
+ * the size-0 isolated-row bug -- a long limit order read as filled while it
+ * was still resting (the bot cancelled it in the same moment), "closed" a
+ * minute later. Never real positions. Matched from the logs: every long
+ * "Limit entry filled" with partial=false logged together with a cancel of
+ * that market's order, Dec 27-30. Removed by exact id, once (marker file).
+ */
+const PHANTOM_IDS = ["QCOM-1798372572482", "SUI-1798372762446", "MET-1798372950477", "META-1798385454779", "PLTR-1798387348490", "ANT-1798387539147", "JUP-1798399632836", "NEAR-1798399823898", "VVV-1798400015574", "GOOGL-1798485328723", "META-1798485508873", "PLTR-1798485691214", "ZEC-1798491680753", "SNDK-1798491863808", "ORCA-1798492045942", "TSM-1798492228500", "JTO-1798495289376", "LIT-1798517260863", "DELL-1798517444298", "GOOGL-1798517626292", "TSLA-1798517809775", "HYPE-1798592667359", "MU-1798592760431", "LIT-1798592947124", "QCOM-1798608283391", "BABA-1798608468283", "WLD-1798608656869", "ETH-1798608817044", "ORCA-1798609641900", "BTC-1798640357032", "SUI-1798640517293", "LIT-1798640705378", "AMD-1798640891966"];
+export function journalRemovePhantoms(): number {
+  const marker = join(VULCAN_DIR, "journal-phantoms-removed-2026-12-30");
+  if (existsSync(marker)) return 0;
+  const ids = new Set(PHANTOM_IDS);
+  const before = j.trades.length;
+  j.trades = j.trades.filter((t) => !ids.has(t.id));
+  const removed = before - j.trades.length;
+  if (removed) save();
+  try {
+    writeFileSync(marker, new Date().toISOString());
+  } catch {
+    /* the journal still saved; it would just check again next start (a no-op) */
+  }
+  logger.info("Removed phantom limit-order trades from the journal", { removed });
+  return removed;
+}
+
 /** For tests. */
 export function journalSnapshot(): Journal {
   return j;

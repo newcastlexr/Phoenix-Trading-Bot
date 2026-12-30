@@ -1,4 +1,4 @@
-import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle, journalOpenTrade, journalCloseStale } from "./journal.js";
+import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle, journalOpenTrade, journalCloseStale, journalRemovePhantoms, pushIfDue } from "./journal.js";
 import { cemaCandleLimit, cemaFetchInterval, config, intervalFor, withInterval } from "./config.js";
 import { logger, logDecision } from "./logger.js";
 import { VulcanClient, isEntryOrder, type LivePosition, type OpenOrder } from "./execution/vulcanClient.js";
@@ -65,6 +65,13 @@ async function main() {
   const vulcan = new VulcanClient();
   await vulcan.ensureReady();
   releasePositionsWithInvalidTargets();
+  if (config.mode === "live") {
+    const removed = journalRemovePhantoms();
+    if (removed) {
+      void pushIfDue(true);
+      void notifyDiscord(`🧹 **Trade journal cleaned up** -- removed ${removed} long limit-order "trades" (Dec 27-30) that never really happened: the bot misread the empty margin account behind a resting order as a fill. The dashboard's totals now leave them out.`);
+    }
+  }
 
   logger.info("Bot starting", {
     // Render sets RENDER_GIT_COMMIT -- lets the logs prove which code is running.
