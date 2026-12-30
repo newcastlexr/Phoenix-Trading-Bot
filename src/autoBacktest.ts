@@ -35,7 +35,7 @@ const STFIB_RUN_ID = "2026-12-10-supertrend-fib-sma9-36";
 // Mean-reversion half-life filter + Kelly sizing test: same one-off rules. OU_TEST=false skips it.
 const OU_RUN_ID = "2026-12-14-ou-half-life";
 // Cipher B + EMA pullback test (owner's strategy, 2026-12-30): same one-off rules. CEMA_TEST=false skips it.
-const CEMA_RUN_ID = "2026-12-30-cipher-ema";
+const CEMA_RUN_ID = "2026-12-30-cipher-ema-minstop";
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,

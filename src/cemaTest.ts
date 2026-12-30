@@ -93,7 +93,7 @@ async function main() {
   const vulcan = new VulcanClient();
   const out: string[] = [];
   out.push(
-    `CIPHER B + EMA ${base.fast}/${base.slow} PULLBACK -- enter at the close of the candle that reaches the ${base.fast} EMA (trend by the ${base.slow} EMA, money flow and WaveTrend as your rules); stop at the swing (lowest low / highest high of the last N candles); take-profit at R x the risk. Setups with a stop over ${base.maxStopPct}% away skipped. Fees included. 1R = what one trade risks (${config.risk.maxRiskPerTradePct}% of the account in your settings).`
+    `CIPHER B + EMA ${base.fast}/${base.slow} PULLBACK -- enter at the close of the candle that reaches the ${base.fast} EMA (trend by the ${base.slow} EMA, money flow and WaveTrend as your rules); stop at the swing (lowest low / highest high of the last N candles); take-profit at R x the risk. Setups with a stop over ${base.maxStopPct}% or under ${base.minStopPct}% away skipped. Fees included. 1R = what one trade risks (${config.risk.maxRiskPerTradePct}% of the account in your settings).`
   );
   for (const iv of INTERVALS) {
     const warm = base.slow + 60;

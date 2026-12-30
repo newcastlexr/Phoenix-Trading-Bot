@@ -255,6 +255,7 @@ export const config = {
       swingLookback: Math.max(2, Math.round(numEnv("CEMA_SWING_LOOKBACK", 10))),
       rr: numEnv("CEMA_RR", 2),
       maxStopPct: numEnv("CEMA_MAX_STOP_PCT", 15),
+      minStopPct: numEnv("CEMA_MIN_STOP_PCT", 0.3),
     },
     forecast: {
       lookback: numEnv("FORECAST_LOOKBACK", 100),

@@ -66,6 +66,8 @@ export interface CipherEmaSettings {
   swingLookback: number;
   rr: number;
   maxStopPct: number;
+  /** skip setups whose stop is closer than this (%): fees would swamp them */
+  minStopPct: number;
 }
 
 export interface CipherEmaSignal {
@@ -113,6 +115,8 @@ export function cipherEmaAt(
   for (let j = from; j <= i; j++) stop = side === 1 ? Math.min(stop, c[j].low) : Math.max(stop, c[j].high);
   const risk = side * (entry - stop);
   if (!(risk > 0)) return { side: 0, ...base, why: `setup, but price is already past the swing ${side === 1 ? "low" : "high"} (${stop})` };
+  if ((risk / entry) * 100 < s.minStopPct)
+    return { side: 0, ...base, why: `setup, but the swing ${side === 1 ? "low" : "high"} is only ${((risk / entry) * 100).toFixed(2)}% away (under ${s.minStopPct}%)` };
   if ((risk / entry) * 100 > s.maxStopPct)
     return { side: 0, ...base, why: `setup, but the swing ${side === 1 ? "low" : "high"} is ${((risk / entry) * 100).toFixed(1)}% away (over ${s.maxStopPct}%)` };
   return { side, stop, tp: entry + side * s.rr * risk, ...base, why: "setup" };

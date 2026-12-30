@@ -252,6 +252,18 @@ export function totalAccountValueUsd(crossPortfolioValue: number, positions: Liv
   );
 }
 
+/**
+ * Splits off rows with an explicit size of zero. Phoenix lists the isolated
+ * margin account behind a resting limit order as a "position" of size 0 with
+ * no side, which used to read as a long: the bot then thought its long limit
+ * orders had filled at once (and cancelled them), and flagged short ones as
+ * untracked positions. A row with no size field at all is kept (unknown).
+ */
+export function splitEmptyPositions(rows: LivePosition[]): { open: LivePosition[]; empty: LivePosition[] } {
+  const isEmpty = (p: LivePosition) => p.sizeTokens === 0;
+  return { open: rows.filter((p) => !isEmpty(p)), empty: rows.filter(isEmpty) };
+}
+
 export function parsePositionList(data: unknown): LivePosition[] {
   const raw = Array.isArray(data) ? data : (data as Record<string, unknown> | null)?.positions;
   if (!Array.isArray(raw)) {
@@ -381,7 +393,7 @@ export class VulcanClient {
       if (r && Date.now() - r.at < 10 * 60 * 1000)
         this.freeCollateralUsd = this.freeCollateralUsd === null ? r.usd : Math.min(this.freeCollateralUsd, r.usd);
       if (equity === undefined) throw new Error(`Unexpected margin status shape: ${JSON.stringify(data)}`);
-      return livePositions ? totalAccountValueUsd(Number(equity), livePositions) : Number(equity);
+      return livePositions ? totalAccountValueUsd(Number(equity), [...livePositions, ...this.emptyIsolatedRows]) : Number(equity);
     } else {
       const data = await runVulcan<Record<string, unknown>>(["paper", "status"]);
       // Verified against real output: `paper init` nests equity under
@@ -641,10 +653,19 @@ export class VulcanClient {
     logger.info("Placed stop-loss on Phoenix", { market, price, result });
   }
 
+  /**
+   * Isolated margin accounts that hold collateral but no position -- the
+   * margin set aside for a resting limit order (2026-12-30). Kept for the
+   * account's value, never treated as positions.
+   */
+  emptyIsolatedRows: LivePosition[] = [];
+
   async listOpenPositions(): Promise<LivePosition[]> {
     const data = this.isLive
       ? await runVulcan<unknown>(["position", "list", ...this.walletArgs()])
       : await runVulcan<unknown>(["paper", "positions"]);
-    return parsePositionList(data);
+    const { open, empty } = splitEmptyPositions(parsePositionList(data));
+    this.emptyIsolatedRows = empty;
+    return open;
   }
 }
