@@ -1,5 +1,5 @@
 import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle, journalOpenTrade, journalCloseStale } from "./journal.js";
-import { config, intervalFor, withInterval } from "./config.js";
+import { cemaCandleLimit, cemaFetchInterval, config, intervalFor, withInterval } from "./config.js";
 import { logger, logDecision } from "./logger.js";
 import { VulcanClient, isEntryOrder, type LivePosition, type OpenOrder } from "./execution/vulcanClient.js";
 import { planTakeProfits } from "./takeProfitPlan.js";
@@ -14,6 +14,7 @@ import {
   cipherExitReason,
   evaluateValueAreaEntry,
   evaluateStPullbackEntry,
+  evaluateCipherEmaEntry,
   forecastExitReason,
   evaluateSupertrendEntry,
   evaluateUtBotEntry,
@@ -261,7 +262,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       continue;
     }
     // Mean Reversion Channel, harmonic and value-area trades exit only at their take-profits, stop or time limit.
-    if (pos.strategy === "mrc" || pos.strategy === "harmonic" || pos.strategy === "valuearea" || pos.strategy === "stpullback") continue;
+    if (pos.strategy === "mrc" || pos.strategy === "harmonic" || pos.strategy === "valuearea" || pos.strategy === "stpullback" || pos.strategy === "cipherema") continue;
     // Each strategy's exits read its own candle size (SUPERTREND_INTERVAL etc.).
     const posInterval = intervalFor(pos.strategy);
     const candles = await vulcan.getRecentCandles(pos.market, undefined, posInterval);
@@ -334,6 +335,10 @@ async function runCycleInner(vulcan: VulcanClient) {
         if (!byInterval.has(iv)) byInterval.set(iv, await vulcan.getRecentCandles(market, undefined, iv));
         return byInterval.get(iv)!;
       };
+      // Cipher B + EMA needs a long history for its 200 EMA (and 12h is built from 4h): fetched separately.
+      let cemaCandles: Candle[] | null = null;
+      const cemaCandlesFor = async (): Promise<Candle[]> =>
+        (cemaCandles ??= await vulcan.getRecentCandles(market, cemaCandleLimit(), cemaFetchInterval()));
       const baseCandles = byInterval.get(baseInterval)!;
       checkFailures.delete(market);
       const currentPrice = baseCandles[baseCandles.length - 1]?.close;
@@ -347,7 +352,7 @@ async function runCycleInner(vulcan: VulcanClient) {
       const holdReasons: string[] = [];
       for (const strat of config.strategy.strategies) {
         const iv = intervalFor(strat);
-        const candles = await candlesFor(iv);
+        const candles = strat === "cipherema" ? await cemaCandlesFor() : await candlesFor(iv);
         let d = withInterval(iv, () =>
           strat === "supertrend"
             ? evaluateSupertrendEntry(market, candles, currentPrice)
@@ -365,10 +370,12 @@ async function runCycleInner(vulcan: VulcanClient) {
                         ? evaluateValueAreaEntry(market, candles, currentPrice)
                         : strat === "stpullback"
                           ? evaluateStPullbackEntry(market, candles, currentPrice)
+                        : strat === "cipherema"
+                          ? evaluateCipherEmaEntry(market, candles, currentPrice)
                         : evaluateEntry(market, candles, currentPrice)
         );
         if (d.action !== "hold" && d.signalTime !== undefined && signalActed.get(`${strat}:${market}`) === d.signalTime) {
-          const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : strat === "harmonic" ? "harmonic pattern" : strat === "forecast" ? "forecast signal" : strat === "cipher" ? "Cipher B signal" : strat === "valuearea" ? "value-area re-entry (one trade each)" : strat === "stpullback" ? "Supertrend pullback (one trade per flip)" : "Supertrend flip";
+          const what = strat === "utbot" ? "UT Bot signal" : strat === "mrc" ? "MRC touch (one trade per candle)" : strat === "harmonic" ? "harmonic pattern" : strat === "forecast" ? "forecast signal" : strat === "cipher" ? "Cipher B signal" : strat === "valuearea" ? "value-area re-entry (one trade each)" : strat === "stpullback" ? "Supertrend pullback (one trade per flip)" : strat === "cipherema" ? "Cipher B + EMA setup (one trade per candle)" : "Supertrend flip";
           d = { market, action: "hold", reason: `Already traded this ${what}` };
         }
         // Momentum filter: skip entries with weak MACD momentum (the backtest's "skip" lines).
@@ -493,6 +500,8 @@ async function runCycleInner(vulcan: VulcanClient) {
               ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.mrc.stopPct}% from entry), take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (inner line)`
             : decision.strategy === "stpullback"
               ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (${config.strategy.stPullback.stop} Fib), take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (-${config.strategy.stPullback.tp} extension)`
+            : decision.strategy === "cipherema"
+              ? `stop $${+decision.stopLossPrice!.toPrecision(6)} (swing ${side === "bid" ? "low" : "high"}), take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (${config.strategy.cipherEma.rr}x the risk)`
             : decision.strategy === "valuearea"
               ? `stop $${+decision.stopLossPrice!.toPrecision(6)}, take-profit $${+decision.finalTakeProfitPrice!.toPrecision(6)} (opposite value-area line)`
               : `stop $${+decision.stopLossPrice!.toPrecision(6)}, targets $${+decision.partialTakeProfitPrice!.toPrecision(6)} / $${+decision.finalTakeProfitPrice!.toPrecision(6)}`

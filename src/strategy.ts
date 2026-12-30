@@ -8,6 +8,7 @@ import { forecastTurns } from "./indicators/forecast.js";
 import { computeWaveTrend } from "./indicators/wavetrend.js";
 import { priorProfiles } from "./indicators/volumeProfile.js";
 import { aboveMa, stretchStarts, swingAt } from "./indicators/swings.js";
+import { aggregateCandles, cipherEmaAt } from "./indicators/cipherEma.js";
 import { journalInTradeBetween } from "./journal.js";
 import { runHpf, HPF_DEFAULTS, HPF_PATTERNS, type HpfMatch, type HpfSettings } from "./indicators/hpf.js";
 import { computeFibLevels, fibExtension } from "./indicators/fibonacci.js";
@@ -738,5 +739,44 @@ export function evaluateStPullbackEntry(market: string, candles: Candle[], curre
     stopLossPrice: lv.stop,
     partialTakeProfitPrice: lv.tp,
     finalTakeProfitPrice: lv.tp,
+  };
+}
+
+/**
+ * Cipher B + 50/200 EMA pullback (owner's strategy, 2026-12-30) on the last
+ * finished candle -- see indicators/cipherEma.ts for the rules. Enters at the
+ * live price; stop at the swing, take-profit CEMA_RR x the risk. Run inside
+ * withInterval(intervalFor("cipherema")): for 12h, `candles` are 4h ones and
+ * are merged here.
+ */
+export function evaluateCipherEmaEntry(market: string, candles: Candle[], currentPrice: number): TradeDecision {
+  const s = config.strategy.cipherEma;
+  const tf = config.candleInterval;
+  const all = tf === "12h" ? aggregateCandles(candles, 3, 14400) : candles;
+  const c = closedCandles(all, tf);
+  const name = `Cipher B + EMA ${s.fast}/${s.slow} (${tf})`;
+  if (c.length < s.slow + 60) return { market, action: "hold", reason: `${name}: needs ${s.slow + 60}+ finished candles; Phoenix returned ${c.length}` };
+  const i = c.length - 1;
+  const sig = cipherEmaAt(c, i, c[i].close, s);
+  const vals = `EMA ${s.fast} ${px(sig.ema50)}, EMA ${s.slow} ${px(sig.ema200)}, money flow ${sig.mfi.toFixed(1)}, WaveTrend ${sig.wt.toFixed(1)}`;
+  if (sig.side === 0) return { market, action: "hold", reason: `${name}: ${sig.why} (${vals})` };
+  const long = sig.side === 1;
+  const stop = sig.stop!;
+  const risk0 = Math.abs(c[i].close - stop);
+  // Don't chase: the setup is the candle's close; skip if price has since moved more than half the risk either way.
+  if (Math.abs(currentPrice - c[i].close) > 0.5 * risk0) {
+    return { market, action: "hold", reason: `${name}: ${long ? "long" : "short"} setup at ${candleTime(c, i)}, but price ${px(currentPrice)} has moved too far from that candle's close ${px(c[i].close)} -- skipped` };
+  }
+  if (long ? currentPrice <= stop : currentPrice >= stop) return { market, action: "hold", reason: `${name}: price is already past the swing ${long ? "low" : "high"} ${px(stop)} -- skipped` };
+  const tp = currentPrice + (long ? 1 : -1) * s.rr * Math.abs(currentPrice - stop);
+  return {
+    market,
+    action: long ? "enter_long" : "enter_short",
+    strategy: "cipherema",
+    signalTime: c[i].time,
+    reason: `${name}: candle at ${candleTime(c, i)} reached the ${s.fast} EMA with price ${long ? "above" : "below"} the ${s.slow} EMA, money flow ${long ? "green" : "red"} and WaveTrend ${long ? "below" : "above"} zero (${vals}). Stop at the swing ${long ? "low" : "high"} ${px(stop)} (last ${s.swingLookback} candles); take-profit ${s.rr}x the risk at ${px(tp)}`,
+    stopLossPrice: stop,
+    partialTakeProfitPrice: tp,
+    finalTakeProfitPrice: tp,
   };
 }

@@ -66,7 +66,7 @@ export function computeSupertrend(candles: Candle[], atrLength = 10, multiplier 
   return out;
 }
 
-const INTERVAL_SECONDS: Record<string, number> = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "1d": 86400 };
+const INTERVAL_SECONDS: Record<string, number> = { "1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400, "12h": 43200, "1d": 86400 };
 
 /** Length of one candle in seconds (unknown interval -> 1 hour). */
 export function intervalSeconds(interval: string): number {

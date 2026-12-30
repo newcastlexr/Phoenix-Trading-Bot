@@ -72,6 +72,10 @@ export const config = {
     valuearea: strEnv("VA_INTERVAL", "1h"),
     // Supertrend pullback: 1h unless set (the backtest's best candle size).
     stpullback: strEnv("STPB_INTERVAL", "1h"),
+    // Cipher B + EMA pullback: 4h unless set (the backtest's better candle
+    // size). 12h is allowed here only: Phoenix has no 12h candles, so the bot
+    // builds them from 4h ones (00:00 / 12:00 UTC, like TradingView).
+    cipherema: strEnv("CEMA_INTERVAL", "4h"),
   } as Record<string, string>,
   candleLookback: numEnv("CANDLE_LOOKBACK", 200),
   // Timezone for the candle times quoted in decision logs / Discord, so a
@@ -239,6 +243,19 @@ export const config = {
       // 3% of the stop room left -- 2026-12-19).
       maxChase: numEnv("STPB_MAX_CHASE", 0.25),
     },
+    // Cipher B + 50/200 EMA pullback (owner's strategy, 2026-12-30). Long when
+    // price is above the 200 EMA, a candle reaches down to the 50 EMA, Cipher
+    // B's money flow is green and the WaveTrend is below zero (short
+    // mirrored). Stop at the swing (lowest low / highest high of the last
+    // CEMA_SWING_LOOKBACK candles), take-profit CEMA_RR x the risk. Skips
+    // setups whose stop is more than CEMA_MAX_STOP_PCT away.
+    cipherEma: {
+      fast: Math.max(2, Math.round(numEnv("CEMA_FAST", 50))),
+      slow: Math.max(3, Math.round(numEnv("CEMA_SLOW", 200))),
+      swingLookback: Math.max(2, Math.round(numEnv("CEMA_SWING_LOOKBACK", 10))),
+      rr: numEnv("CEMA_RR", 2),
+      maxStopPct: numEnv("CEMA_MAX_STOP_PCT", 15),
+    },
     forecast: {
       lookback: numEnv("FORECAST_LOOKBACK", 100),
       sines: numEnv("FORECAST_SINES", 5),
@@ -342,16 +359,16 @@ function oneOf<T extends string>(value: string, allowed: readonly T[], fallback:
   return allowed.find((a) => a.toLowerCase() === value.toLowerCase()) ?? fallback;
 }
 
-function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea" | "stpullback"> {
+function parseFilterStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea" | "stpullback" | "cipherema"> {
   const v = raw.trim().toLowerCase();
   if (v === "" || v === "off" || v === "false" || v === "none") return [];
-  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea", "stpullback"];
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea", "stpullback"] as const;
+  if (v === "all" || v === "on" || v === "true") return ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea", "stpullback", "cipherema"];
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea", "stpullback", "cipherema"] as const;
   return [...new Set(v.split(",").map((x) => x.trim()).filter((x): x is (typeof known)[number] => (known as readonly string[]).includes(x)))];
 }
 
-function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea" | "stpullback"> {
-  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea", "stpullback"] as const;
+function parseStrategies(raw: string): Array<"divergence" | "supertrend" | "utbot" | "mrc" | "harmonic" | "forecast" | "cipher" | "valuearea" | "stpullback" | "cipherema"> {
+  const known = ["divergence", "supertrend", "utbot", "mrc", "harmonic", "forecast", "cipher", "valuearea", "stpullback", "cipherema"] as const;
   const list = raw
     .toLowerCase()
     .split(",")
@@ -381,6 +398,7 @@ export function candlesNeeded(): number {
   if (s.strategies.includes("cipher")) n = Math.max(n, 300);
   // Value area: two full days/weeks of its own candles (the finished one plus the current).
   if (s.strategies.includes("stpullback")) n = Math.max(n, 300);
+  // (Cipher B + EMA loads its own, longer history: cemaCandleLimit().)
   if (s.strategies.includes("valuearea")) {
     const per = (s.valueArea.period === "week" ? 604800 : 86400) / intervalSecondsOf(intervalFor("valuearea"));
     n = Math.max(n, Math.min(2000, Math.ceil(2 * per + 10)));
@@ -404,9 +422,20 @@ function intervalSecondsOf(iv: string): number {
 }
 const BASE_INTERVAL = config.candleInterval;
 
+/** Cipher B + EMA: the candle size fetched from Phoenix (12h is built from 4h). */
+export function cemaFetchInterval(): string {
+  return intervalFor("cipherema") === "12h" ? "4h" : intervalFor("cipherema");
+}
+/** Candles to fetch for it: enough for the 200 EMA to settle (~3x its length), capped at 2000. */
+export function cemaCandleLimit(): number {
+  const per = intervalFor("cipherema") === "12h" ? 3 : 1;
+  return Math.min(2000, (3 * config.strategy.cipherEma.slow + 100) * per);
+}
+
 /** The candle size a strategy trades on (its *_INTERVAL, else CANDLE_INTERVAL). */
 export function intervalFor(strategy: string | undefined): string {
   const iv = strategy ? config.strategyIntervals[strategy] : "";
+  if (strategy === "cipherema" && iv === "12h") return "12h";
   return iv && VALID_INTERVALS.includes(iv) ? iv : BASE_INTERVAL;
 }
 
