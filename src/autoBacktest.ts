@@ -36,6 +36,8 @@ const STFIB_RUN_ID = "2026-12-10-supertrend-fib-sma9-36";
 const OU_RUN_ID = "2026-12-14-ou-half-life";
 // Cipher B + EMA pullback test (owner's strategy, 2026-12-30): same one-off rules. CEMA_TEST=false skips it.
 const CEMA_RUN_ID = "2026-12-30-cipher-ema-minstop";
+// ADX check of real value-area / MRC trades (owner's question, 2026-12-31). ADX_TEST=false skips it.
+const ADX_RUN_ID = "2026-12-31-adx";
 
 /**
  * A short fingerprint of the trading settings (strategy, candle sizes,
@@ -150,7 +152,9 @@ export function runBacktestOnceInBackground(): void {
   const ou = process.env.OU_TEST !== "false" && !existsSync(ouMarker);
   const cemaMarker = join(markerDir, `cema-posted-${CEMA_RUN_ID}`);
   const cema = process.env.CEMA_TEST !== "false" && !existsSync(cemaMarker);
-  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher && !avpt && !va && !stfib && !ou && !cema) return;
+  const adxMarker = join(markerDir, `adx-posted-${ADX_RUN_ID}`);
+  const adx = process.env.ADX_TEST !== "false" && !existsSync(adxMarker);
+  if (!afterDeploy && !weekly && !optimize && !sweep && !cipher && !avpt && !va && !stfib && !ou && !cema && !adx) return;
   running = true;
 
   const script = join(dirname(fileURLToPath(import.meta.url)), "backtest.js");
@@ -329,6 +333,18 @@ export function runBacktestOnceInBackground(): void {
         if (r.err) await notifyDiscord(`⚠️ **Cipher B + EMA test didn't finish** -- ${r.err.split("\n")[0].slice(0, 400)}`);
         mkdirSync(markerDir, { recursive: true });
         writeFileSync(cemaMarker, new Date().toISOString());
+      }
+      if (adx) {
+        logger.info("Running the ADX check of real trades in the background; results go to Discord");
+        const r = await runChild(join(dirname(fileURLToPath(import.meta.url)), "adxTest.js"), [], process.env);
+        if (r.out) {
+          logger.info(`ADX check results:\n${r.out}`);
+          await notifyDiscord("🧪 **Does value area get hit in trends? ADX check of your real trades.** ADX measures trend strength: under 20 is choppy, over 25 is trending, over 40 is a strong trend. Uses your actual trades and Phoenix candles; no trades were placed.");
+          for (const chunk of discordChunks(r.out)) await notifyDiscord("```\n" + chunk + "\n```");
+        }
+        if (r.err) await notifyDiscord(`⚠️ **ADX check didn't finish**: ${r.err.split("\n")[0].slice(0, 400)}`);
+        mkdirSync(markerDir, { recursive: true });
+        writeFileSync(adxMarker, new Date().toISOString());
       }
     } catch (e) {
       logger.warn("Couldn't post backtest results", {
