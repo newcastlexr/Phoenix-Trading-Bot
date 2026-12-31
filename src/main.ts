@@ -1,4 +1,4 @@
-import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle, journalOpenTrade, journalCloseStale, journalRemovePhantoms, pushIfDue } from "./journal.js";
+import { journalOpen, journalLeg, journalClose, journalClosedOnPhoenix, journalPartialOnPhoenix, journalPrice, journalCycle, journalOpenTrade, journalCloseStale, journalRemovePhantoms, journalSnapshot, pushIfDue } from "./journal.js";
 import { cemaCandleLimit, cemaFetchInterval, config, intervalFor, withInterval } from "./config.js";
 import { logger, logDecision } from "./logger.js";
 import { VulcanClient, isEntryOrder, type LivePosition, type OpenOrder } from "./execution/vulcanClient.js";
@@ -26,6 +26,7 @@ import { loadPositions, savePositions } from "./state/positionStore.js";
 import { loadPending, savePending, type PendingEntry } from "./state/pendingStore.js";
 import { notifyDiscord } from "./notify/discord.js";
 import { guardDisk } from "./diskGuard.js";
+import { allStandings, allowanceMult, allowanceSettings, byPriority, changeMessage, describe, holdBackUsd, resumeFromEnv, standing, updateAllowances } from "./risk/allowance.js";
 import { runBacktestOnceInBackground } from "./autoBacktest.js";
 import { vstopLabel, vstopTrend } from "./vstopFilter.js";
 import { momentumCheck } from "./momentumFilter.js";
@@ -65,6 +66,10 @@ async function main() {
   const vulcan = new VulcanClient();
   await vulcan.ensureReady();
   releasePositionsWithInvalidTargets();
+  if (allowanceSettings.on) {
+    const resumed = resumeFromEnv();
+    for (const r of resumed) void notifyDiscord(`▶️ **${r} turned back on** (STRATEGY_RESUME). It starts with a clean slate: only its trades from now on count toward its allowance.`);
+  }
   if (config.mode === "live") {
     const removed = journalRemovePhantoms();
     if (removed) {
@@ -104,6 +109,31 @@ async function main() {
  * what the next restart should remember, so this can't be skipped just
  * because runCycleInner exited through one of its several return points.
  */
+// Strategy allowances: re-worked from the journal every cycle; changes go to Discord.
+let allowanceSummaryPosted = false;
+function refreshAllowances(equityUsd: number) {
+  if (!allowanceSettings.on) return;
+  try {
+    const closed = journalSnapshot()
+      .trades.filter((t) => t.closedAt !== undefined && typeof t.pnlUsd === "number")
+      .map((t) => ({ strategy: t.strategy, closedAt: t.closedAt!, pnlUsd: t.pnlUsd! }));
+    const changes = updateAllowances(closed, equityUsd);
+    if (!allowanceSummaryPosted) {
+      allowanceSummaryPosted = true;
+      const lines = allStandings().map(describe);
+      logger.info("Strategy allowances", { standings: allStandings() });
+      if (lines.length) void notifyDiscord(`📊 **Strategy allowances** (normal size = ${config.risk.maxRiskPerTradePct}% risk per trade)\n${lines.join("\n")}`);
+      return; // the first pass after a start is reported as the summary, not as changes
+    }
+    for (const c of changes) {
+      logger.info("Strategy allowance changed", { strategy: c.strategy, from: c.from, to: c.to, mult: c.standing.mult });
+      void notifyDiscord(changeMessage(c));
+    }
+  } catch (err) {
+    logger.warn("Strategy allowance update failed", { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 // For the trade journal: the latest account value and Phoenix's open positions.
 let cycleEquityUsd: number | null = null;
 let cycleLive: Array<{ market: string; unrealizedPnlUsd: number }> = [];
@@ -138,6 +168,7 @@ async function runCycleInner(vulcan: VulcanClient) {
   const equityUsd = await vulcan.getEquityUsd(livePositions); // main account + isolated positions
   cycleEquityUsd = equityUsd;
   cycleLive = livePositions;
+  refreshAllowances(equityUsd);
   circuitBreaker.recordEquity(equityUsd);
   const justTripped = circuitBreaker.check();
 
@@ -357,7 +388,11 @@ async function runCycleInner(vulcan: VulcanClient) {
       // the next candle.
       let decision: TradeDecision = { market, action: "hold", reason: "" };
       const holdReasons: string[] = [];
-      for (const strat of config.strategy.strategies) {
+      for (const strat of byPriority(config.strategy.strategies)) {
+        if (allowanceMult(strat) === 0) {
+          holdReasons.push(`${strat} is cut off until you review it (lost ${standing(strat)?.dropPct.toFixed(1)}% of the account since its best)`);
+          continue;
+        }
         const iv = intervalFor(strat);
         const candles = strat === "cipherema" ? await cemaCandlesFor() : await candlesFor(iv);
         let d = withInterval(iv, () =>
@@ -468,6 +503,14 @@ async function runCycleInner(vulcan: VulcanClient) {
             : undefined,
         freeCollateralUsd:
           config.mode === "live" && vulcan.freeCollateralUsd !== null ? vulcan.freeCollateralUsd - spentThisCycleUsd : undefined,
+        allowanceMult: allowanceMult(decision.strategy),
+        holdBackUsd: holdBackUsd(
+          decision.strategy,
+          equityUsd,
+          (st) =>
+            openPositions.filter((p) => p.strategy === st).reduce((a, p) => a + p.collateralUsd, 0) +
+            pending.filter((p) => p.strategy === st).reduce((a, p) => a + p.collateralUsd, 0)
+        ),
       });
 
       if (!sizing.allowed) {

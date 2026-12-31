@@ -221,3 +221,13 @@ src/
 - **No process supervision** is set up. Wrap this with something that restarts on crash (pm2, systemd, a Render background worker) if it's going to run unattended for real.
 - **Price source for new-entry decisions** is last-candle close, not live orderbook bid/ask. For entries that's a reasonable approximation; for anything latency-sensitive, call `vulcan market orderbook` instead.
 - Consider whether some of this bot's custom logic (divergence + Fib zones) is worth eventually expressing as rules Vulcan's own `strategy ta start` runner could execute directly -- it would get you ledger-backed pause/resume/finalize and detached background runs for free. As of this Vulcan version, that runner only supports single-indicator threshold/cross conditions, not multi-bar divergence or derived Fibonacci levels, so this bot's own loop is still doing the part Vulcan can't.
+
+## Strategy allowances (2026-12-31)
+
+The bot manages how much each strategy may trade with, from that strategy's own closed trades in the journal (`src/risk/allowance.ts`, state in `~/.vulcan/trading-bot-allowance-<mode>.json`):
+
+- **Warning and docked** when a strategy's losses since its best point reach `ALLOW_WARN_PCT` (10) of the account: it trades at `ALLOW_DOCK_MULT` (0.5) of normal size. It gets the full allowance back if it recovers to within `ALLOW_RECOVER_PCT` (5) of its best.
+- **Cut off and flagged for review** at `ALLOW_CUT_PCT` (20): no new trades for it (open ones finish normally). Turn it back on with `STRATEGY_RESUME` = text containing its name, e.g. `valuearea 12/31/2026`; it acts once per new value and the strategy starts a clean slate.
+- **Boost** (only with `ALLOW_BOOST=true`): last `ALLOW_BOOST_TRADES` (20) trades made `ALLOW_BOOST_PCT` (10) of the account gives `ALLOW_BOOST_MULT` (1.5x), `ALLOW_BOOST2_PCT` (20) gives `ALLOW_BOOST2_MULT` (2x); needs `ALLOW_BOOST_MIN_TRADES` (10). Stays on until results fall below half the threshold. Boosted strategies are checked first on each market and other strategies leave `PRIORITY_RESERVE_PCT` (25) of the account free for them. Off by default: on the Dec 1-30 trades every boost setting did worse.
+- Size = `MAX_RISK_PER_TRADE_PCT` and `MAX_SINGLE_ASSET_EXPOSURE_PCT` times the multiplier. Changes and a summary at each start go to Discord. `ALLOWANCES=false` turns it all off.
+- Replay on the Dec 1-30 journal (each trade scaled to the size it would have had): 10%/20% without boost +$25 vs -$56 actual; Cipher cut Dec 8, Supertrend Dec 18; value area docked Dec 18 to 22, never cut.
